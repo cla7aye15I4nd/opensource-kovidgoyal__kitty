@@ -285,6 +285,7 @@ CELL_BG_PROGRAM: int
 BLIT_PROGRAM: int
 SCREENSHOT_PROGRAM: int
 ROUNDED_RECT_PROGRAM: int
+FRAME_PROGRAM: int
 DECORATION: int
 BLINK: int
 DIM: int
@@ -581,6 +582,17 @@ def set_os_window_chrome(os_window_id: int) -> bool:
     pass
 
 def set_borders_rects(os_window_id: int, tab_id: int, rects: list[Border]) -> None: ...
+def set_floating_windows(os_window_id: int, tab_id: int, floats: Sequence[tuple[int, float]]) -> None: ...
+def test_sort_windows_by_stacking_order(windows: Sequence[tuple[int, int]], active_window: int) -> tuple[tuple[int, ...], int]: ...
+def test_window_under_mouse(
+    screen: Screen,
+    windows: Sequence[tuple[int, int, int, int, int, int, int, int, int, int]],
+    rects: Sequence[tuple[int, int, int, int, int, bool, int, bool]],
+    viewport_width: int,
+    viewport_height: int,
+    x: float,
+    y: float,
+) -> tuple[int, int]: ...
 def os_window_has_background_image(os_window_id: int) -> bool:
     pass
 
@@ -1427,9 +1439,19 @@ class Screen:
     def bell(self) -> None: ...
     def pause_rendering(self, pause: bool = True, for_how_long_in_ms: int = 100) -> bool: ...
     def smooth_scroll_define(
-        self, id: int, left: int, top: int, right: int, bottom: int, capacity: int = 1, private_overflow: bool = False, horizontal: bool = False
+        self,
+        id: int,
+        left: int,
+        top: int,
+        right: int,
+        bottom: int,
+        capacity: int = 1,
+        private_overflow: bool = False,
+        horizontal: bool = False,
+        position: int = 0,
     ) -> bool: ...
     def smooth_scroll(self, id: int, delta_pixels: int) -> int | None: ...
+    def smooth_scroll_to(self, id: int, position: int) -> int | None: ...
     def smooth_scroll_remove(self, id: int) -> bool: ...
     def smooth_scroll_regions(self) -> Tuple[Dict[str, int | bool], ...]: ...
     def smooth_scroll_overflow(self, id: int, above: bool) -> Tuple[str, ...]: ...
