@@ -140,6 +140,14 @@ Detailed list of changes
   with :option:`launch --dock-spec`, the :code:`--dock-edge`,
   :code:`--dock-size` and :code:`--dock-skip-focus` options are deprecated
 
+- The confirmations and questions kitty asks, such as when closing a tab or OS
+  window or when a program wants to read the clipboard, are now shown in
+  translucent popups floating over the window, sized to fit, rather than in
+  overlay windows that cover it. Floating windows created with
+  :code:`modal=yes` in :option:`launch --float-spec` are modal in the same
+  way. The :ac:`close_window` action can be used to close modal windows,
+  including kitty's own popups
+
 - Support for **bidirectional text** (Arabic, Hebrew, etc.), with correct
   shaping, cursor movement, IME and selection on right-to-left text, see
   :ref:`bidi_support`
@@ -251,6 +259,18 @@ Detailed list of changes
 - :doc:`transfer kitten </kittens/transfer>`: When receiving over an existing
   file in a directory that is not writable, preserve the file if the transfer
   is interrupted (:pull:`10961`)
+
+- :doc:`dnd kitten </kittens/dnd>`: When moving files, only remove source
+  files that were actually moved, leaving files added or changed during the
+  drop in place and listing them. Never follow symlinks when removing the
+  moved files, and sanitize file names before displaying them (:pull:`10962`)
+
+- :doc:`dnd kitten </kittens/dnd>`: Preserve an existing destination file when
+  replacing it with a dropped directory fails (:pull:`10963`)
+
+- :ac:`save_as_session`: Fix the working directory of a program running in the
+  shell being saved instead of that of the shell, so the restored shell started
+  in the wrong directory (:iss:`10964`)
 
 - Linux: Desktop notifications: Look up icons in the configured icon theme,
   not just the default one

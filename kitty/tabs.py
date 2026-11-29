@@ -72,7 +72,7 @@ from .layout.base import DragOverlayMode, Layout
 from .layout.interface import all_layouts, create_layout_object_for, evict_cached_layouts
 from .progress import ProgressState
 from .tab_bar import TabBar, TabBarData, WindowDropTarget, apply_title_template
-from .types import CloseEvent, DockSpec, FloatSpec, WindowResizeDragData, ac
+from .types import CloseEvent, DockSpec, FloatSpec, WindowResizeDragData, ac, float_offset
 from .typing_compat import EdgeLiteral, SessionTab, SessionType, TypedDict
 from .utils import cmdline_for_hold, color_as_int, log_error, natsort_key, platform_window_id, resolved_shell, shlex_split, which
 from .window import CwdRequest, Watchers, Window, WindowCreationSpec, WindowDict, global_watchers
@@ -296,6 +296,8 @@ class Tab:  # {{{
         # Layouts this tab has used, by name. Their state is preserved when
         # switching away, so it can be saved to a session as well.
         self._used_layouts: dict[str, Layout] = {}
+        # The OS window dock or float a session focuses in this tab, see _startup()
+        self.session_os_window_focus_id = 0
         self.cwd = self.args.directory
         # Session files expand variables in the cwd when they are parsed, so it
         # must not be expanded again when launching children.
@@ -417,11 +419,40 @@ class Tab:  # {{{
 
     def startup(self, session_tab: SessionTab) -> None:
         self.allow_relayouts = False
+        # Modal windows would keep the focus while the rest of the session is
+        # created, preventing later windows and focus commands from taking it,
+        # so they are made modal only once the whole session is loaded. The
+        # deferral is done by the tab manager, as OS window floats are created
+        # in its active tab, which is not this tab while it is starting up.
+        tm = self.tab_manager_ref()
+        owns_deferral = tm is not None and tm.deferred_modal_window_ids is None
+        if tm is not None and owns_deferral:
+            tm.deferred_modal_window_ids = []
         try:
             self._startup(session_tab)
         finally:
             self.allow_relayouts = True
-        self.relayout()
+            if tm is not None and owns_deferral:
+                deferred, tm.deferred_modal_window_ids = tm.deferred_modal_window_ids or [], None
+                tm.make_windows_modal(deferred)
+            self.relayout()
+
+    def init_modal_state(self, window: Window, floating: FloatSpec | None, overlay_for: int | None = None) -> None:
+        """
+        Make a new window modal if floating.modal, or if it is an overlay over a
+        modal window, so that the window that has the focus in the modal group
+        is modal. Deferred while a session is loaded, see startup().
+        """
+        modal = floating is not None and floating.modal
+        tm = self.tab_manager_ref()
+        deferred = None if tm is None else tm.deferred_modal_window_ids
+        if not modal and overlay_for is not None and (overlaid := self.windows.id_map.get(overlay_for)) is not None:
+            modal = overlaid.is_modal_popup or (deferred is not None and overlaid.id in deferred)
+        if modal:
+            if deferred is None:
+                window.is_modal_popup = True
+            else:
+                deferred.append(window.id)
 
     def _startup(self, session_tab: SessionTab) -> None:
         target_tab = self
@@ -483,7 +514,13 @@ class Tab:  # {{{
         if not did_focus_matching_spec and not active_window_id:
             active_window_id = first_window_id
         if active_window_id and not did_focus_matching_spec:
-            self.windows.set_active_window_group_for(active_window_id)
+            if self.windows.window_for_id(active_window_id) is None:
+                # An OS window dock or float, hosted in the active tab while the
+                # session is loaded. It is focused when this tab becomes the active
+                # tab, see TabManager.add_tabs_from_session()
+                self.session_os_window_focus_id = active_window_id
+            else:
+                self.windows.set_active_window_group_for(active_window_id)
         if session_tab.layout_state:
             self.unserialize_layout_state_from_session(session_tab.layout_state)
 
@@ -524,11 +561,13 @@ class Tab:  # {{{
         saved_windows: list[Window] | None = None,
         os_window_docks: Sequence[WindowGroup] = (),
         os_window_floats: Sequence[WindowGroup] = (),
+        os_window_focus: WindowGroup | None = None,
     ) -> list[str]:
         """
         If saved_windows is not None, the windows written to the session are
         appended to it. The os_window_docks and os_window_floats are written
         after the windows of this tab, but only if this tab has some windows to write.
+        If os_window_focus is one of them and is written, it gets the focus.
         """
         from .session import escape_session_value, is_safe_for_session_line, sanitize_for_session_line, session_launch_line
 
@@ -537,6 +576,9 @@ class Tab:  # {{{
         # Docks and floats are launched immediately after the group they are
         # attached to, so that it is the active group when they are created. Tab
         # docks and floats come next, followed by the OS window docks and floats.
+        # Modal floats, along with any overlays in their groups, are not saved:
+        # they are transient dialogs, restoring one would block its tab as soon
+        # as the session is loaded.
         groups: list[WindowGroup] = []
         dock_args: dict[int, list[str]] = {}
         for g in self.windows.groups:
@@ -546,7 +588,7 @@ class Tab:  # {{{
                     groups.append(d)
                     dock_args[d.id] = d.dock.as_launch_args('window')
             for d in g.floats:
-                if d.floating is not None:
+                if d.floating is not None and not d.floating.modal:
                     groups.append(d)
                     dock_args[d.id] = d.floating.as_launch_args('window')
         for d in self.windows.tab_docks:
@@ -554,7 +596,7 @@ class Tab:  # {{{
                 groups.append(d)
                 dock_args[d.id] = d.dock.as_launch_args('tab')
         for d in self.windows.tab_floats:
-            if d.floating is not None:
+            if d.floating is not None and not d.floating.modal:
                 groups.append(d)
                 dock_args[d.id] = d.floating.as_launch_args('tab')
         os_window_dock_ids: set[int] = set()
@@ -564,7 +606,7 @@ class Tab:  # {{{
                 dock_args[d.id] = d.dock.as_launch_args('os-window')
                 os_window_dock_ids.add(d.id)
         for d in os_window_floats:
-            if d.floating is not None:
+            if d.floating is not None and not d.floating.modal:
                 groups.append(d)
                 dock_args[d.id] = d.floating.as_launch_args('os-window')
                 os_window_dock_ids.add(d.id)
@@ -579,7 +621,9 @@ class Tab:  # {{{
             return cwd
 
         most_common_cwd = ''
-        cwds = {w.id: make_relative(w.cwd_for_serialization) for g in groups for w in g}
+        # Computed once per window, as it inspects running processes, which can change between calls
+        serialized = {w.id: w.serialized_child(ser_opts) for g in groups for w in g}
+        cwds = {w.id: make_relative(w.cwd_for_serialization(serialized[w.id])) for g in groups for w in g}
         # The OS window docks and floats do not belong to this tab, so they do not influence its cwd
         # The tab cwd is written as is in a cd line, so only cwds that are safe
         # for that are eligible. Windows with other cwds get an explicit,
@@ -589,11 +633,12 @@ class Tab:  # {{{
 
             most_common_cwd, _ = Counter(tab_cwds).most_common(1)[0]
         emitted_group_ids: set[int] = set()
+        group_cmds: list[tuple[WindowGroup, list[str]]] = []
         for g in groups:
             if (owner := self.windows.dock_owner(g)) is not None and owner.id not in emitted_group_ids:
                 # cannot dock or float over a group that is not in the session
                 continue
-            if g.id in os_window_dock_ids and not launch_cmds:
+            if g.id in os_window_dock_ids and not group_cmds:
                 break
             gw: list[str] = []
             for window in g:
@@ -601,7 +646,11 @@ class Tab:  # {{{
                     continue
                 cwd = cwds[window.id]
                 lc = window.as_launch_command(
-                    ser_opts, '' if cwd == most_common_cwd else cwd, is_overlay=bool(gw), extra_launch_args=() if gw else dock_args.get(g.id, ())
+                    ser_opts,
+                    '' if cwd == most_common_cwd else cwd,
+                    is_overlay=bool(gw),
+                    extra_launch_args=() if gw else dock_args.get(g.id, ()),
+                    serialized=serialized[window.id],
                 )
                 if lc:
                     gw.append(session_launch_line(lc))
@@ -609,9 +658,25 @@ class Tab:  # {{{
                         saved_windows.append(window)
             if gw:
                 emitted_group_ids.add(g.id)
-                launch_cmds.extend(gw)
-                if g is active_group:
-                    launch_cmds.append('focus')
+                group_cmds.append((g, gw))
+        if os_window_focus is not None and os_window_focus.id in emitted_group_ids:
+            focus_group_id = os_window_focus.id
+        elif active_group is not None and active_group.id in emitted_group_ids:
+            focus_group_id = active_group.id
+        else:
+            # The active group is not saved, either because it is a modal window
+            # or because none of its windows matched, focus the saved group that
+            # had the focus before it. Groups that cannot take the focus, such as
+            # hidden floats, are skipped, and so are the OS window docks and floats
+            # unless this tab hosts them, as they lose the focus when they move
+            # between tabs.
+            hosted_os_window_group_ids = {g.id for g in chain(self.windows.os_window_docks, self.windows.os_window_floats)}
+            focus_candidates = {g.id for g, _gw in group_cmds if g.focusable and (g.id not in os_window_dock_ids or g.id in hosted_os_window_group_ids)}
+            focus_group_id = next((gid for gid in reversed(self.windows.active_group_history) if gid in focus_candidates), -1)
+        for g, gw in group_cmds:
+            launch_cmds.extend(gw)
+            if g.id == focus_group_id:
+                launch_cmds.append('focus')
         if launch_cmds:
             enabled_layouts = list(self.enabled_layouts)
             layout = self._current_layout_name
@@ -755,11 +820,13 @@ class Tab:  # {{{
             self.relayout_borders()
 
     def update_floating_windows(self) -> None:
-        "Tell the rendering code which windows are floating, in stacking order, bottommost first"
+        "Tell the rendering code which windows are floating, in stacking order, bottommost first, and which is a modal popup"
+        modal = self.windows.modal_window
         set_floating_windows(
             self.os_window_id,
             self.id,
             tuple((w.id, g.floating.opacity) for g in self.windows.iter_float_groups() if g.floating is not None for w in g),
+            0 if modal is None else modal.id,
         )
 
     def relayout_borders(self) -> None:
@@ -905,11 +972,12 @@ class Tab:  # {{{
                 self.os_window_docks_changed()
         return applied
 
-    def float_box(self, group: WindowGroup) -> tuple[int, int, int, int] | None:
+    def float_box(self, group: WindowGroup) -> tuple[float, float, int, int] | None:
         """
         The position, relative to the area it floats over, and the size of the
         content of a floating group, in cells, as (x, y, width, height). The
-        title bar is not included in the height.
+        position can be fractional, the size is whole cells. The title bar is
+        not included in the height.
         """
         if group.floating is None or group.float_area is None or (geom := group.geometry) is None:
             return None
@@ -917,12 +985,12 @@ class Tab:  # {{{
         if cw < 1 or ch < 1:
             return None
         area, s = group.float_area, geom.spaces
-        x = round((geom.left - s.left - area.left) / cw)
-        y = round((geom.top - s.top - area.top) / ch)
+        x = float_offset((geom.left - s.left - area.left) / cw)
+        y = float_offset((geom.top - s.top - area.top) / ch)
         title_bar = 1 if group.floating.title_bar and geom.ynum > 1 else 0
         return x, y, geom.xnum, geom.ynum - title_bar
 
-    def set_float_box(self, group: WindowGroup, x: int, y: int, width: int, height: int) -> bool:
+    def set_float_box(self, group: WindowGroup, x: float, y: float, width: int, height: int) -> bool:
         """
         Place a floating group at the specified position, relative to the
         area it floats over, with the specified size of its content, in cells,
@@ -938,8 +1006,8 @@ class Tab:  # {{{
         ydec = group.decoration('top') + group.decoration('bottom') + (ch if spec.title_bar else 0)
         width = max(1, min(width, (area.width - xdec) // cw))
         height = max(1, min(height, (area.height - ydec) // ch))
-        x = max(0, min(x, (area.width - width * cw - xdec) // cw))
-        y = max(0, min(y, (area.height - height * ch - ydec) // ch))
+        x = float_offset(max(0, min(x, (area.width - width * cw - xdec) / cw)))
+        y = float_offset(max(0, min(y, (area.height - height * ch - ydec) / ch)))
         new_spec = spec._replace(anchor='top-left', width=width, width_is_percent=False, height=height, height_is_percent=False, x_offset=x, y_offset=y)
         if new_spec == spec:
             return False
@@ -966,7 +1034,7 @@ class Tab:  # {{{
         self.relayout()
         return None
 
-    def drag_float(self, window_id: int, edges: int, start: tuple[int, int, int, int], dx: int, dy: int) -> None:
+    def drag_float(self, window_id: int, edges: int, start: tuple[float, float, int, int], dx: int, dy: int) -> None:
         """
         Move a floating window, when edges is zero, or resize it by moving the
         specified edges, by the specified number of cells from where it was when
@@ -988,18 +1056,42 @@ class Tab:  # {{{
                 dx = min(dx, width - 1)
                 x, width = x + dx, width - dx
                 if x < 0:
-                    x, width = 0, width + x
+                    x, width = 0, int(width + x)
             elif edges & RIGHT_EDGE:
                 # The left edge stays put, so the window can only grow up to the edge of the area
-                width = min(width + dx, (area.width - xdec - x * cw) // cw)
+                width = min(width + dx, int((area.width - xdec - x * cw) // cw))
             if edges & TOP_EDGE:
                 dy = min(dy, height - 1)
                 y, height = y + dy, height - dy
                 if y < 0:
-                    y, height = 0, height + y
+                    y, height = 0, int(height + y)
             elif edges & BOTTOM_EDGE:
-                height = min(height + dy, (area.height - ydec - y * ch) // ch)
+                height = min(height + dy, int((area.height - ydec - y * ch) // ch))
         self.set_float_box(group, x, y, width, height)
+
+    def move_float_by_pixels(self, window_id: int, start: tuple[float, float, int, int], dx: int, dy: int) -> None:
+        """
+        Move a floating window by the specified number of pixels from where it
+        was when the drag started, so that it follows the mouse smoothly. The
+        move is made permanent by end_float_move().
+        """
+        if (group := self.windows.float_for_window_id(window_id)) is None or group.floating is None:
+            return
+        changed = self.set_float_box(group, *start)
+        if group.float_drag_offset != (dx, dy):
+            group.float_drag_offset = (dx, dy)
+            changed = True
+        if changed:
+            self.relayout()
+
+    def end_float_move(self, window_id: int) -> None:
+        "Store the position of a floating window moved by move_float_by_pixels() in its spec, as a fractional number of cells"
+        if (group := self.windows.float_for_window_id(window_id)) is None or group.float_drag_offset == (0, 0):
+            return
+        box = self.float_box(group)
+        group.float_drag_offset = (0, 0)
+        if box is None or not self.set_float_box(group, *box):
+            self.relayout()
 
     def drag_resize_target_windows(self, window: Window, x: float, y: float, edges: int) -> WindowResizeDragData:
         if (f := self.windows.float_for_window_id(window.id)) is not None:
@@ -1230,7 +1322,11 @@ class Tab:  # {{{
         is True, otherwise to the tab. Docking to the OS window requires this
         tab to host the OS window docks, see TabManager.host_os_window_docks_in().
         When floating is specified, the window floats over dock_owner, the OS
-        window or the tab, in the same way.
+        window or the tab, in the same way. A floating window with floating.modal
+        is a popup that keeps the focus and the input until it is closed, see
+        Window.is_modal_popup. While a session is being loaded into this tab, it
+        is made modal only once all the windows of the session are created, see
+        startup().
         """
         cs = WindowCreationSpec(
             use_shell=use_shell,
@@ -1281,6 +1377,8 @@ class Tab:  # {{{
         )
         window.creation_spec = cs
         window.restored_scrollback = restored_scrollback
+        # Before adding the window, so that it can take the focus from another modal popup
+        self.init_modal_state(window, floating, overlay_for)
         # Must add child before laying out so that resize_pty succeeds
         get_boss().add_child(window)
         self._add_window(
@@ -1313,6 +1411,9 @@ class Tab:  # {{{
         remote_control_passwords: dict[str, Sequence[str]] | None = None,
         pass_fds: tuple[int, ...] = (),
         remote_control_fd: int = -1,
+        floating: FloatSpec | None = None,
+        dock_owner: WindowGroup | None = None,
+        os_window_dock: bool = False,
     ) -> Window:
         return self.new_window(
             use_shell=False,
@@ -1333,6 +1434,9 @@ class Tab:  # {{{
             pass_fds=pass_fds,
             remote_control_fd=remote_control_fd,
             launch_request=special_window.launch_request,
+            floating=floating,
+            dock_owner=dock_owner,
+            os_window_dock=os_window_dock,
         )
 
     @ac('win', 'Close all windows in the tab other than the currently active window')
@@ -1395,6 +1499,10 @@ class Tab:  # {{{
         """
         group = self.windows.group_for_window(window)
         windows = tuple(self.windows.windows_in_group_of(window))
+        if group is not None and group.floating is not None:
+            # A floating group becomes a normal group, which cannot be modal
+            for w in windows:
+                w.is_modal_popup = False
         docks: list[tuple[DockSpec, tuple[Window, ...]]] = []
         floats: list[tuple[FloatSpec, tuple[Window, ...]]] = []
         if group is not None and not group.is_attached:
@@ -1464,6 +1572,9 @@ class Tab:  # {{{
 
     def set_active_window(self, x: Window | int, for_keep_focus: Window | None = None) -> None:
         if (w := self.windows.window_for_id(x) if isinstance(x, int) else x) is not None:
+            if self.windows.focus_blocked_by_modal(self.windows.group_for_window(w)):
+                # Do not raise or show floats either, they could cover the modal popup
+                return
             if (f := self.windows.float_for_window_id(w.id)) is not None and f.floating is not None and f.floating.hidden:
                 # Focusing a hidden floating window, for instance with kitten @ focus-window, shows it
                 self.set_float_hidden(w, False)
@@ -1694,7 +1805,7 @@ class Tab:  # {{{
         """
         if (group := self.windows.float_for_window_id(window.id)) is None or (current := group.floating) is None or spec == current:
             return False
-        group.floating = spec._replace(hidden=current.hidden)
+        group.floating = spec._replace(hidden=current.hidden, modal=current.modal)
         if not spec.focusable and self.windows.active_float is group:
             # A window that can no longer be focused gives the focus back
             self.windows.make_previous_group_active()
@@ -1870,6 +1981,8 @@ class WindowBeingDropped(NamedTuple):
 
 class TabManager:  # {{{
     confirm_close_window_id: int = 0
+    # The ids of the modal windows created while a session is loaded, see Tab.startup()
+    deferred_modal_window_ids: list[int] | None = None
     # Set when the user confirmed closing this OS window
     close_confirmed: bool = False
     num_of_windows_with_progress: int = 0
@@ -1942,7 +2055,10 @@ class TabManager:  # {{{
 
         if active_tab is not None:
             idx = self.tabs.index(active_tab)
+            # Moves the OS window docks and floats into the active tab
             self._set_active_tab(idx)
+        self.apply_session_os_window_focus(added_tabs)
+        if active_tab is not None:
             # We need to update last_focused_at so that switch_to_session is
             # called after the session is created respects the result of
             # focus_tab.
@@ -1953,6 +2069,21 @@ class TabManager:  # {{{
             w = tab.active_window
             for q in tab:
                 q.focus_changed(w is q and tab is active_tab)
+
+    def apply_session_os_window_focus(self, added_tabs: Sequence[Tab]) -> None:
+        """
+        Focus the OS window dock or float that a just loaded session focuses in
+        the active tab, which now hosts them, see Tab._startup(). Only the tabs
+        added by the session are considered, the OS window docks and floats do
+        not keep the focus in the other tabs.
+        """
+        pending = {t.id: t.session_os_window_focus_id for t in added_tabs}
+        for t in added_tabs:
+            t.session_os_window_focus_id = 0
+        if (at := self.active_tab) is None or not (wid := pending.get(at.id, 0)):
+            return
+        if (w := at.windows.window_for_id(wid)) is not None and (g := at.windows.group_for_window(w)) is not None and g.focusable:
+            at.set_active_window(w)
 
     @property
     def active_tab_idx(self) -> int:
@@ -2050,6 +2181,9 @@ class TabManager:  # {{{
         for w in moved:
             w.change_tab(tab)
         tab.windows.adopt_os_window_docks()
+        # A modal OS window float keeps the focus in every tab it is shown in
+        if tab.windows.focus_modal_group(notify=False) and (aw := tab.active_window) is not None:
+            set_active_window(self.os_window_id, tab.id, aw.id)
         if moved:
             # The space for the docks is reserved in every tab, so the other
             # windows in tab are not resized, but the docks need to be placed
@@ -2069,6 +2203,18 @@ class TabManager:  # {{{
         for w in windows:
             detach_window(self.os_window_id, tab.id, w.id)
         self._os_window_docks_parked = bool(windows)
+
+    def make_windows_modal(self, window_ids: Sequence[int]) -> None:
+        "Make the specified windows modal, in each tab the topmost shown modal window takes the focus"
+        boss = get_boss()
+        tabs: dict[int, Tab] = {}
+        for wid in window_ids:
+            if (w := boss.window_id_map.get(wid)) is not None and (tab := w.tabref()) is not None:
+                w.is_modal_popup = True
+                tabs[tab.id] = tab
+        for tab in tabs.values():
+            tab.windows.focus_modal_group()
+            tab.relayout()
 
     def sync_os_window_docks(self) -> None:
         "Ensure the windows of the OS window docks are in the active tab"
@@ -2246,18 +2392,51 @@ class TabManager:  # {{{
         ans: list[str] = []
         active_tab_idx = -1
         last_focused_at: list[float] = []
-        # The OS window docks are written in the first tab that has windows
-        # to write. When restored, they are moved to the active tab.
+        # The OS window docks and floats are written once, in the active tab if
+        # it has windows to write, otherwise in the first tab that does. When
+        # restored, they are moved to the active tab. Writing them in the active
+        # tab means the focus is restored to them when one of them had it.
         os_window_docks: Sequence[WindowGroup] = self.os_window_docks
         os_window_floats: Sequence[WindowGroup] = self.os_window_floats
-        for tab in self.tabs:
-            saved_windows: list[Window] = []
-            if lines := tab.serialize_state_as_session(session_path, matched_windows, ser_opts, saved_windows, os_window_docks, os_window_floats):
+        active_tab = self.active_tab
+        os_window_focus: WindowGroup | None = None
+        active_tab_session: tuple[list[str], list[Window]] | None = None
+        if active_tab is not None:
+            ag = active_tab.windows.active_group
+            if ag is not None and any(g is ag for g in chain(os_window_docks, os_window_floats)):
+                os_window_focus = ag
+            active_windows: list[Window] = []
+            lines = active_tab.serialize_state_as_session(session_path, matched_windows, ser_opts, active_windows, os_window_docks, os_window_floats)
+            active_tab_session = lines, active_windows
+            if lines:
                 os_window_docks = os_window_floats = ()
-                if tab is self.active_tab:
+        saved_tabs: list[tuple[Tab, list[str]]] = []
+        # The tab that is not the active tab and hosts the OS window docks and floats, with its index in saved_tabs
+        fallback_host: tuple[Tab, int] | None = None
+        for tab in self.tabs:
+            if tab is active_tab and active_tab_session is not None:
+                lines, saved_windows = active_tab_session
+            else:
+                saved_windows = []
+                lines = tab.serialize_state_as_session(
+                    session_path, matched_windows, ser_opts, saved_windows, os_window_docks, os_window_floats, os_window_focus
+                )
+            if lines:
+                if tab is active_tab:
                     active_tab_idx = len(last_focused_at)
+                elif os_window_docks or os_window_floats:
+                    fallback_host = tab, len(saved_tabs)
+                os_window_docks = os_window_floats = ()
                 last_focused_at.append(max((w.last_focused_at for w in saved_windows), default=0))
-                ans.extend(lines)
+                saved_tabs.append((tab, lines))
+        focus_tab_idx = index_of_tab_to_focus_in_session(active_tab_idx, last_focused_at)
+        if fallback_host is not None and os_window_focus is not None and fallback_host[1] != focus_tab_idx:
+            # The OS window docks and floats are moved to the focused tab when the
+            # session is loaded, losing the focus, so the fallback host keeps its own
+            tab, i = fallback_host
+            saved_tabs[i] = tab, tab.serialize_state_as_session(session_path, matched_windows, ser_opts, None, self.os_window_docks, self.os_window_floats)
+        for _tab, lines in saved_tabs:
+            ans.extend(lines)
         if ans:
             prefix = [] if is_first else ['', '', 'new_os_window']
             from .session import sanitize_for_session_line
@@ -2270,7 +2449,7 @@ class TabManager:  # {{{
                 prefix.extend(self.serialize_geometry_as_session())
             ans = prefix + ans
             ans.append('')
-            ans.append(f'focus_tab {index_of_tab_to_focus_in_session(active_tab_idx, last_focused_at)}')
+            ans.append(f'focus_tab {focus_tab_idx}')
         return ans
 
     def serialize_geometry_as_session(self) -> list[str]:

@@ -1567,11 +1567,9 @@ mouse_region(bool detect_borders, bool detect_title_bar) {
         // Searched from the end, so that floating windows are found before the windows below them
         for (unsigned int i = is_over_float ? float_under_mouse + 1 : t->num_windows; i-- > 0;) {
             Window *win = t->windows + i;
-            if (contains_mouse(win) && win->render_data.screen) {
-                ans.window_idx = i;
-                ans.window = win;
-                break;
-            } else if (detect_title_bar && win->visible) {
+            // The title bar is checked first, as the area of the window used by
+            // contains_mouse() extends over it by the padding of the window
+            if (detect_title_bar && win->visible) {
                 const WindowRenderData *trd = &win->window_title_render_data;
                 if (trd->screen && trd->geometry.right > trd->geometry.left && trd->geometry.bottom > trd->geometry.top) {
                     if (w->mouse_x >= trd->geometry.left && w->mouse_x < trd->geometry.right && w->mouse_y >= trd->geometry.top &&
@@ -1582,6 +1580,11 @@ mouse_region(bool detect_borders, bool detect_title_bar) {
                         break;
                     }
                 }
+            }
+            if (contains_mouse(win) && win->render_data.screen) {
+                ans.window_idx = i;
+                ans.window = win;
+                break;
             }
             // The mouse is over the decorations of a floating window, not the windows below it
             if (i == float_under_mouse) break;
@@ -1603,6 +1606,14 @@ mouse_region(bool detect_borders, bool detect_title_bar) {
         }
     }
     return ans;
+}
+
+// True if the OS window has a modal popup and the mouse is over anything
+// other than it, input to which is blocked, see Window.is_modal_popup
+static bool
+outside_modal_popup(const OSWindow *osw, const MouseRegion *r) {
+    const id_type m = modal_window_id(osw);
+    return m && (!r->window || r->window->id != m);
 }
 
 void
@@ -1678,7 +1689,8 @@ hovered_window(OSWindow **osw) {
 static void
 update_hovered_window(int mods) {
     MouseRegion r = mouse_region(true, true);
-    set_currently_hovered_window(r.window && !r.window_border && !r.in_title_bar ? r.window->id : 0, mods, false);
+    const bool hovers = r.window && !r.window_border && !r.in_title_bar && !outside_modal_popup(global_state.callback_os_window, &r);
+    set_currently_hovered_window(hovers ? r.window->id : 0, mods, false);
 }
 
 // Ends the grab of the mouse when the last button whose press was reported to
@@ -1832,6 +1844,10 @@ enter_event(int modifiers, bool cursor_moved) {
     if (global_state.redirect_mouse_handling || global_state.active_drag_in_window || global_state.tracked_drag_in_window || grab_window_id) return;
     MouseRegion r = mouse_region(false, false);
     Window *w = r.window;
+    if (outside_modal_popup(global_state.callback_os_window, &r)) {
+        set_currently_hovered_window(0, modifiers, false);
+        return;
+    }
     const id_type hovered_window_id = w ? w->id : 0;
     set_currently_hovered_window(hovered_window_id, modifiers, cursor_moved);
     if (!w || r.in_tab_bar || r.in_title_bar) return;
@@ -2072,6 +2088,15 @@ mouse_event_impl(const int button, int modifiers, int action) {
     MouseRegion r = mouse_region(true, true);
     w = r.window;
     window_idx = r.window_idx;
+    if (outside_modal_popup(osw, &r) && !global_state.tab_being_dragged.id && !global_state.window_being_dragged.id && !tab_bar_selection_in_progress(osw)) {
+        // Only the modal popup gets input, drags in progress when it appeared are allowed to finish
+        set_currently_hovered_window(0, modifiers, false);
+        mouse_cursor_shape = DEFAULT_POINTER;
+        if (mouse_cursor_shape != old_cursor) set_mouse_cursor(mouse_cursor_shape);
+        if (button > -1 && action == GLFW_PRESS) call_boss(modal_input_blocked, "K", modal_window_id(osw));
+        debug("blocked by modal popup\n");
+        return;
+    }
     const id_type hovered_window_id = w && !r.window_border && !r.in_title_bar ? w->id : 0;
     set_currently_hovered_window(hovered_window_id, modifiers, true);
     if (hovered_window_id) {
@@ -2707,6 +2732,9 @@ scroll_event(const GLFWScrollEvent *ev) {
     if (gw) {
         w = gw;
         r.in_tab_bar = false;
+    } else if (outside_modal_popup(osw, &r)) {
+        debug("scroll blocked by modal popup\n");
+        return;
     }
     // Programs are told only about events in their window
     const bool in_reporting_area = gw || (w && w == r.window && !r.in_title_bar && !pointer_over_scrollbar(w));
@@ -3227,12 +3255,14 @@ test_window_under_mouse(PyObject *self UNUSED, PyObject *args) {
     // space_left, space_top, space_right, space_bottom) in the order of the
     // windows array, rects a sequence of (left, top, right, bottom, border_type,
     // horizontal, owner, is_frame) border rects. Returns the id of the window under the mouse,
-    // zero if none, and whether the mouse is over a window border.
+    // zero if none, the edges of the window border the mouse is over and
+    // whether input there is blocked by the modal popup modal_window_id, if any.
     Screen *screen;
     PyObject *wspec, *rspec;
     unsigned viewport_width, viewport_height;
     double x, y;
-    if (!PyArg_ParseTuple(args, "O!OOIIdd", &Screen_Type, &screen, &wspec, &rspec, &viewport_width, &viewport_height, &x, &y)) return NULL;
+    id_type modal_window_id = 0;
+    if (!PyArg_ParseTuple(args, "O!OOIIdd|K", &Screen_Type, &screen, &wspec, &rspec, &viewport_width, &viewport_height, &x, &y, &modal_window_id)) return NULL;
     RAII_PyObject(wseq, PySequence_Fast(wspec, "windows must be a sequence"));
     if (!wseq) return NULL;
     RAII_PyObject(rseq, PySequence_Fast(rspec, "rects must be a sequence"));
@@ -3279,7 +3309,7 @@ test_window_under_mouse(PyObject *self UNUSED, PyObject *args) {
         r->horizontal = horizontal;
         r->is_frame = is_frame;
     }
-    Tab tab = {.windows = windows, .num_windows = (unsigned)num_windows};
+    Tab tab = {.windows = windows, .num_windows = (unsigned)num_windows, .modal_window_id = modal_window_id};
     tab.border_rects.rect_buf = rects;
     tab.border_rects.num_border_rects = tab.border_rects.num_base_rects = (unsigned)num_rects;
     for (Py_ssize_t i = 0; i < num_rects; i++) {
@@ -3303,8 +3333,9 @@ test_window_under_mouse(PyObject *self UNUSED, PyObject *args) {
     OSWindow *saved = global_state.callback_os_window;
     global_state.callback_os_window = &osw;
     MouseRegion r = mouse_region(true, true);
+    const bool blocked = outside_modal_popup(&osw, &r);
     global_state.callback_os_window = saved;
-    return Py_BuildValue("KI", r.window ? r.window->id : 0, (unsigned)r.window_border);
+    return Py_BuildValue("KIO", r.window ? r.window->id : 0, (unsigned)r.window_border, blocked ? Py_True : Py_False);
 }
 
 static PyMethodDef module_methods[] = {

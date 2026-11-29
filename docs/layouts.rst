@@ -396,8 +396,8 @@ settings in :option:`launch --float-spec`. Its :code:`size` is of the form
 :code:`WIDTHxHEIGHT`, where each of the width and height is a number of cells
 or, with a :code:`%` suffix, a percentage of the window, tab or OS window being
 floated over. It is placed using its :code:`anchor`, such as :code:`center` or
-:code:`top-left`, and then moved by the number of cells given by its
-:code:`offset`. Floating windows are always kept inside the area they float
+:code:`top-left`, and then moved by the number of cells, possibly
+fractional, given by its :code:`offset`. Floating windows are always kept inside the area they float
 over, being moved and made smaller as needed when the area shrinks.
 
 A :code:`float-window` belongs to the window it floats over. It is placed
@@ -445,7 +445,9 @@ The :ac:`resize_window` action and :ref:`kitten @ resize-window
 <at-resize-window>` change its size in whole cells, keeping its anchor and
 offset. Moving or resizing a floating window with the mouse or with
 :ac:`move_window` makes its placement absolute, relative to the top left
-corner of the area it floats over, with its size in cells.
+corner of the area it floats over, with its size in cells. Moving it with the
+mouse places it exactly where it is dropped, so its offset can be a fractional
+number of cells.
 
 Floating windows can be hidden and shown again with the
 :ac:`toggle_floating_window` action, the programs running in hidden floating
@@ -463,6 +465,23 @@ with the scratch pad created at startup, for example in a :doc:`session
 
 When the scratch pad is shown, but does not have the keyboard focus, for
 example, after switching tabs, the key focuses it, otherwise it hides it.
+
+Floating windows created with :code:`modal=yes` in :option:`launch
+--float-spec` are *modal*, like the popups kitty uses for its own
+confirmations and questions. A modal window keeps the keyboard focus and gets
+all keyboard and mouse input to its OS window while its tab is active, until
+it is closed. Only shortcuts and mouse actions that act on the modal window
+itself work, such as copying, pasting, scrolling, changing the font size and
+:ac:`close_window`, which can always be used to dismiss it. Anything else
+makes its border flash. This is useful for dialogs run from scripts, for
+example::
+
+    kitten @ launch --type=float-window --float-spec "size=60x10 modal=yes" --cwd=current --hold sh -c 'read -p "Deploy? [y/N] " a && [ "$a" = y ] && ./deploy.sh'
+
+Modal windows are not saved by :ac:`save_as_session`. They can be created in
+session files, in which case they become modal once the whole session has been
+loaded. Remote control commands are not blocked by modal windows, so scripts can still
+close, hide or switch away from them.
 
 Floating windows can be controlled from scripts with :doc:`remote control
 <remote-control>`. :ref:`kitten @ set-float-spec <at-set-float-spec>` changes

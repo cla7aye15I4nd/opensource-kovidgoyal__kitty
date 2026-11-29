@@ -83,6 +83,10 @@ class WindowGroup:
         self.floats: list[WindowGroup] = []
         # The area a floating group was placed in by the last layout, see Layout.layout_floats()
         self.float_area: Region | None = None
+        # A temporary offset in pixels, added to the placement of a floating
+        # group while it is being moved with the mouse, so that it follows the
+        # pointer smoothly rather than jumping a cell at a time, see Tab.move_float_by_pixels()
+        self.float_drag_offset: tuple[int, int] = (0, 0)
         # The geometry the layout allocated to this group, includes the area of its docks
         self.allocated_geometry: WindowGeometry | None = None
 
@@ -467,8 +471,40 @@ class WindowList:
                 self.active_group_history.remove(g.id)
             self.active_group_history.append(g.id)
 
+    @property
+    def modal_group(self) -> WindowGroup | None:
+        """
+        The topmost floating group that is a modal popup, see
+        Window.is_modal_popup. A hidden popup is not modal, as it cannot be
+        seen, it becomes modal again when it is shown.
+        """
+        ans = None
+        for g in self.iter_float_groups():
+            if g.floating is not None and not g.floating.hidden and any(w.is_modal_popup for w in g):
+                ans = g
+        return ans
+
+    @property
+    def modal_window(self) -> WindowType | None:
+        "The modal popup that has the focus and gets all input, if any"
+        g = self.modal_group
+        return None if g is None else self.id_map.get(g.active_window_id)
+
+    def focus_modal_group(self, notify: bool = True) -> bool:
+        "Give the focus to the modal popup, if there is one and it does not have the focus. Returns True if the focus changed."
+        if (m := self.modal_group) is not None and self.active_group is not m:
+            return self._set_active_group(m, notify)
+        return False
+
+    def focus_blocked_by_modal(self, group: WindowGroup | None) -> bool:
+        "True if focusing group is not allowed, because a modal popup keeps the focus until it is closed"
+        m = self.modal_group
+        return m is not None and group is not m
+
     def set_active_group_idx(self, i: int, notify: bool = True) -> bool:
         changed = False
+        if 0 <= i < len(self.groups) and self.focus_blocked_by_modal(self.groups[i]):
+            return False
         if 0 <= i < len(self.groups) and (i != self._active_group_idx or self._active_attached_id):
             old_active_window = self.active_window
             self._push_to_history(self.active_group)
@@ -482,7 +518,7 @@ class WindowList:
         return changed
 
     def _set_active_attached(self, group: WindowGroup, notify: bool = True) -> bool:
-        if not group.is_attached or not group.focusable or group.id == self._active_attached_id:
+        if not group.is_attached or not group.focusable or group.id == self._active_attached_id or self.focus_blocked_by_modal(group):
             return False
         old_active_window = self.active_window
         self._push_to_history(self.active_group)
@@ -697,6 +733,25 @@ class WindowList:
             return window if g is not None else None
         owner = self.dock_owner(g) or self.active_main_group
         return None if owner is None else self.id_map.get(owner.active_window_id)
+
+    def popup_target_for(self, window: WindowType) -> tuple[WindowGroup | None, bool]:
+        """
+        What a popup for the window should float over, as (dock_owner,
+        os_window_dock) suitable for add_window(). Popups float over the group
+        of a normal window. For docked and floating windows they float over
+        whatever the window is attached to, so that they are drawn above it.
+        """
+        g = self.group_for_window(window)
+        if g is None:
+            return None, False
+        if not g.is_attached:
+            return g, False
+        scope = g.float_scope if g.floating is not None else g.dock_scope
+        if scope == 'os-window':
+            return None, self.hosts_os_window_docks
+        if scope == 'window':
+            return self.dock_owner(g), False
+        return None, False
 
     def iter_windows_with_number(self, only_visible: bool = True) -> Iterator[tuple[int, WindowType]]:
         for i, g in enumerate(self.groups):
@@ -955,6 +1010,9 @@ class WindowList:
                     self._remove_attached_group(group)
                 else:
                     self._remove_main_group(group)
+        if (modal := self.modal_group) is not None and self.active_group is not modal:
+            # The focus returns to a modal popup below the removed window, as when closing a popup over a popup
+            self._set_active_attached(modal, notify=False)
         new_active_window = self.active_window
         if old_active_window is not new_active_window:
             self.notify_on_active_window_change(old_active_window, new_active_window)

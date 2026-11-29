@@ -495,6 +495,16 @@ class DeferredWatcherCalls:
 call_watchers = DeferredWatcherCalls()
 
 
+class SerializedChild(NamedTuple):
+    # The program a saved session will restart in a window
+    # A command other than the shell that the window was created with, run directly
+    cmd: tuple[str, ...] = ()
+    # Run by the shell at startup, either a command line as typed into the shell or as an argv
+    cmd_at_shell_startup: str | list[str] = ''
+    # The restarted program is the foreground process rather than the process the window was created with
+    needs_foreground_cwd: bool = False
+
+
 class WindowCreationSpec(NamedTuple):
     use_shell: bool = True
     cmd: list[str] | None = None
@@ -878,6 +888,15 @@ class Window:
         self.last_reported_pty_size = (-1, -1, -1, -1)
         self._pause_resize_notifications_to_child: tuple[int, int, int, int] | None = None
         self.needs_attention = False
+        # A popup that keeps the focus, and gets all the input to its OS
+        # window, while its tab is active, until it is closed
+        self.is_modal_popup = False
+        # One of the popups kitty uses for confirmations, choices and
+        # questions, see Boss.run_kitten_with_metadata()
+        self.is_kitty_popup = False
+        # The number of remaining steps of the flashing of the border, see flash_border()
+        self.border_flash_steps = 0
+        self.border_flash_timer_id: int | None = None
         self.activation_token_request_pending = False
         self.activation_token_invalid_request_logged = False
         self.ignore_focus_changes = self.initial_ignore_focus_changes
@@ -1579,6 +1598,14 @@ class Window:
         action = get_options().mousemap.get(ev)
         if action is None:
             return False
+        if self.is_modal_popup:
+            from .options.utils import MapType
+            from .popups import is_allowed_in_modal_popup
+
+            if not is_allowed_in_modal_popup(action, MapType.MOUSE_MAP):
+                # Only the actions that act on the popup itself work in a modal popup
+                self.flash_border()
+                return True
         handled = False
         for _step in range(steps):
             handled = get_boss().combine(action, window_for_dispatch=self, dispatch_type='MouseEvent') or handled
@@ -1733,6 +1760,36 @@ class Window:
         elif self.os_window_id == current_focused_os_window_id():
             # Cancel IME composition after loses focus
             update_ime_position_for_window(self.id, False, -1)
+
+    @property
+    def border_flash_on(self) -> bool:
+        "True while the border is shown in the bell color by flash_border()"
+        return self.border_flash_steps > 0 and self.border_flash_steps % 2 == 0
+
+    def flash_border(self) -> None:
+        "Flash the border, as when input is blocked by this window being a modal popup. Ignored while already flashing."
+        if self.border_flash_steps or self.destroyed:
+            return
+        # Two flashes, each on and then off, the steps count down from 4: on, off, on, off
+        self.border_flash_steps = 4
+        self._update_border_flash()
+        self.border_flash_timer_id = add_timer(self._border_flash_step, 0.1, True)
+
+    def _border_flash_step(self, timer_id: int | None) -> None:
+        self.border_flash_steps = max(0, self.border_flash_steps - 1)
+        if not self.border_flash_steps or self.destroyed:
+            self.border_flash_steps = 0
+            self._stop_border_flash_timer()
+        self._update_border_flash()
+
+    def _stop_border_flash_timer(self) -> None:
+        if self.border_flash_timer_id is not None:
+            remove_timer(self.border_flash_timer_id)
+            self.border_flash_timer_id = None
+
+    def _update_border_flash(self) -> None:
+        if not self.destroyed and (tab := self.tabref()) is not None:
+            tab.relayout_borders()
 
     def clear_needs_attention(self) -> None:
         if self.needs_attention:
@@ -2445,6 +2502,7 @@ class Window:
         if self.clear_progress_timer:
             remove_timer(self.clear_progress_timer)
             self.clear_progress_timer = 0
+        self._stop_border_flash_timer()
         self.clipboard_request_manager.close()
         del self.kitten_result_processors
         if hasattr(self, 'screen'):
@@ -2726,14 +2784,67 @@ class Window:
             ans['user_vars'] = self.user_vars
         return ans
 
-    @property
-    def cwd_for_serialization(self) -> str:
-        cwd = self.get_cwd_of_child(oldest=False) or self.get_cwd_of_child(oldest=True) or self.child.cwd
-        if self.screen.last_reported_cwd and self.at_prompt and not self.child_is_remote:
-            cwd = path_from_osc7_url(self.screen.last_reported_cwd) or cwd
-        return cwd
+    def serialized_child(self, ser_opts: SaveAsSessionOptions) -> SerializedChild:
+        "Return what a saved session will restart in this window"
+        from kittens.ssh.utils import is_kitten_cmdline as is_ssh_kitten_cmdline
+        from kittens.ssh.utils import remove_env_var_from_cmdline, set_cwd_in_cmdline, set_single_env_var_in_cmdline
 
-    def as_launch_command(self, ser_opts: SaveAsSessionOptions, cwd: str, is_overlay: bool = False, extra_launch_args: Sequence[str] = ()) -> list[str]:
+        if self.creation_spec and self.creation_spec.cmd and self.creation_spec.cmd != resolved_shell(get_options()):
+            cmd = list(self.creation_spec.cmd)
+            if is_ssh_kitten_cmdline(cmd) and self.at_prompt and self.screen.last_reported_cwd:
+                set_cwd_in_cmdline(path_from_osc7_url(self.screen.last_reported_cwd), cmd)
+            return SerializedChild(cmd=tuple(cmd))
+        if not ser_opts.use_foreground_process:
+            return SerializedChild()
+        if kssh_cmdline := self.ssh_kitten_cmdline():
+            remove_env_var_from_cmdline('KITTY_SI_RUN_COMMAND_AT_STARTUP', kssh_cmdline)
+            if self.at_prompt:
+                if self.screen.last_reported_cwd:
+                    set_cwd_in_cmdline(path_from_osc7_url(self.screen.last_reported_cwd), kssh_cmdline)
+            elif self.last_cmd_cmdline:
+                set_single_env_var_in_cmdline('KITTY_SI_RUN_COMMAND_AT_STARTUP', self.last_cmd_cmdline, kssh_cmdline)
+            return SerializedChild(cmd_at_shell_startup=kssh_cmdline)
+        if self.at_prompt:
+            return SerializedChild()
+        if self.last_cmd_cmdline:
+            # The command is re-run as typed, so it must run in the shell's cwd
+            return SerializedChild(cmd_at_shell_startup=self.last_cmd_cmdline)
+        if self.child.root_pid != (pid := self.child.pid_for_cwd) and pid is not None:
+            # we have a shell running some command
+            if fcmd := self.child.cmdline_of_pid(pid):
+                if not os.path.isabs(fcmd[0]):
+                    from .child import abspath_of_exe
+
+                    try:
+                        fcmd[0] = abspath_of_exe(pid)
+                    except Exception as e:
+                        log_error(f'Failed to get absolute path of executable for process {pid} with error: {e}')
+                return SerializedChild(cmd_at_shell_startup=fcmd, needs_foreground_cwd=True)
+        return SerializedChild()
+
+    def cwd_for_serialization(self, serialized: SerializedChild) -> str:
+        if not serialized.needs_foreground_cwd:
+            # The process the window was created with is restarted, possibly
+            # re-running a command typed into it, so use its cwd rather than
+            # that of whatever it is running. The reported cwd is used only
+            # when it comes from a shell at its prompt or from the root
+            # process, as programs run by the shell can report their own cwd,
+            # for example, zsh reports it in subshells such as: (cd /tmp && cmd)
+            if self.screen.last_reported_cwd and (self.at_prompt or self.root_in_foreground_processes) and not self.child_is_remote:
+                if cwd := path_from_osc7_url(self.screen.last_reported_cwd):
+                    return cwd
+            if cwd := self.get_cwd_of_root_child():
+                return cwd
+        return self.get_cwd_of_child(oldest=False) or self.get_cwd_of_child(oldest=True) or self.child.cwd
+
+    def as_launch_command(
+        self,
+        ser_opts: SaveAsSessionOptions,
+        cwd: str,
+        is_overlay: bool = False,
+        extra_launch_args: Sequence[str] = (),
+        serialized: SerializedChild | None = None,
+    ) -> list[str]:
         "Return a launch command that can be used to serialize this window. Empty list indicates not serializable."
         if self.actions_on_close or self.actions_on_focus_change or self.actions_on_removal:
             # such windows are typically UI kittens. The actions are not
@@ -2792,53 +2903,16 @@ class Window:
             ans.append(f'--type={t}')
         ans.extend(extra_launch_args)
 
-        from kittens.ssh.utils import is_kitten_cmdline as is_ssh_kitten_cmdline
-        from kittens.ssh.utils import remove_env_var_from_cmdline, set_cwd_in_cmdline, set_single_env_var_in_cmdline
-
-        cmd: list[str] = []
-        if self.creation_spec and self.creation_spec.cmd:
-            if self.creation_spec.cmd != resolved_shell(get_options()):
-                cmd = self.creation_spec.cmd
-                if is_ssh_kitten_cmdline(cmd):
-                    if self.at_prompt:
-                        if self.screen.last_reported_cwd:
-                            set_cwd_in_cmdline(path_from_osc7_url(self.screen.last_reported_cwd), cmd)
+        sc = self.serialized_child(ser_opts) if serialized is None else serialized
         unserialize_data: dict[str, int | list[str] | str] = {'id': self.id}
-        if not cmd and ser_opts.use_foreground_process:
-
-            def make_exe_absolute(cmd: list[str], pid: int) -> None:
-                if cmd and not os.path.isabs(cmd[0]):
-                    with suppress(Exception):
-                        from .child import abspath_of_exe
-
-                        cmd[0] = abspath_of_exe(pid)
-
-            kssh_cmdline = self.ssh_kitten_cmdline()
-            if kssh_cmdline:
-                remove_env_var_from_cmdline('KITTY_SI_RUN_COMMAND_AT_STARTUP', kssh_cmdline)
-                if self.at_prompt:
-                    if self.screen.last_reported_cwd:
-                        set_cwd_in_cmdline(path_from_osc7_url(self.screen.last_reported_cwd), kssh_cmdline)
-                else:
-                    if self.last_cmd_cmdline:
-                        set_single_env_var_in_cmdline('KITTY_SI_RUN_COMMAND_AT_STARTUP', self.last_cmd_cmdline, kssh_cmdline)
-                unserialize_data['cmd_at_shell_startup'] = kssh_cmdline
-            elif not self.at_prompt:
-                if self.last_cmd_cmdline:
-                    unserialize_data['cmd_at_shell_startup'] = self.last_cmd_cmdline
-                elif self.child.root_pid != (pid := self.child.pid_for_cwd) and pid is not None:
-                    # we have a shell running some command
-                    with suppress(Exception):
-                        fcmd = self.child.cmdline_of_pid(pid)
-                        if fcmd:
-                            make_exe_absolute(fcmd, pid)
-                            unserialize_data['cmd_at_shell_startup'] = fcmd
+        if sc.cmd_at_shell_startup:
+            unserialize_data['cmd_at_shell_startup'] = sc.cmd_at_shell_startup
         # Session parsing expands variables in options once, so every option
         # is escaped once here. Options whose already expanded values are
         # expanded again when the window is created, such as --env, must be
         # escaped once more where they are added above. The metadata and
         # command are read verbatim.
-        return ['launch', unserialize_launch_flag + json.dumps(unserialize_data), *map(escape_session_value, ans), *cmd]
+        return ['launch', unserialize_launch_flag + json.dumps(unserialize_data), *map(escape_session_value, ans), *sc.cmd]
 
     # }}}
 

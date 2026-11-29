@@ -1,6 +1,7 @@
 #!/usr/bin/env python
 # License: GPLv3 Copyright: 2021, Kovid Goyal <kovid at kovidgoyal.net>
 
+import math
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from enum import Enum
 from functools import update_wrapper
@@ -44,6 +45,12 @@ class FloatEdges(NamedTuple):
     top: float = 0
     right: float = 0
     bottom: float = 0
+
+
+def float_offset(x: float) -> float:
+    "The offset of a floating window in cells, with the precision kept, enough for an exact position in pixels"
+    ans = round(x, 3)
+    return int(ans) if ans == int(ans) else ans
 
 
 def number_as_string(x: float) -> str:
@@ -213,9 +220,11 @@ class FloatSpec(NamedTuple):
     width_is_percent: bool = True
     height: float = 50
     height_is_percent: bool = True
-    # Offsets in cells from the anchored position, positive values move right and down
-    x_offset: int = 0
-    y_offset: int = 0
+    # Offsets in cells from the anchored position, positive values move right
+    # and down. They can be fractional, as for floating windows moved with the
+    # mouse, see float_offset()
+    x_offset: float = 0
+    y_offset: float = 0
     focusable: bool = True
     opacity: float = 1
     title_bar: bool = False
@@ -234,6 +243,9 @@ class FloatSpec(NamedTuple):
     shadow_opacity: float = 0.4
     # In pixels
     shadow_offset: tuple[int, int] = (0, 0)
+    # A modal floating window keeps the focus and gets all the input to its OS
+    # window, while its tab is active, until it is closed, see Window.is_modal_popup
+    modal: bool = False
 
     @property
     def size_as_string(self) -> str:
@@ -244,7 +256,7 @@ class FloatSpec(NamedTuple):
 
     @property
     def offset_as_string(self) -> str:
-        return f'{self.x_offset},{self.y_offset}'
+        return f'{number_as_string(self.x_offset)},{number_as_string(self.y_offset)}'
 
     @property
     def as_spec_string(self) -> str:
@@ -281,6 +293,8 @@ class FloatSpec(NamedTuple):
             ans.append(f'shadow-color={color_setting_as_string(self.shadow_color)}@{number_as_string(self.shadow_opacity)}')
         if self.shadow_offset != d.shadow_offset:
             ans.append(f'shadow-offset={self.shadow_offset[0]},{self.shadow_offset[1]}')
+        if self.modal != d.modal:
+            ans.append(f'modal={"yes" if self.modal else "no"}')
         return ' '.join(ans)
 
     def as_launch_args(self, scope: FloatScope) -> list[str]:
@@ -307,6 +321,7 @@ class FloatSpec(NamedTuple):
             'shadow_color': color_setting_as_string(self.shadow_color),
             'shadow_opacity': self.shadow_opacity,
             'shadow_offset': f'{self.shadow_offset[0]},{self.shadow_offset[1]}',
+            'modal': self.modal,
             'spec': self.as_spec_string,
         }
 
@@ -358,10 +373,12 @@ def parse_float_spec(*settings: str, base: FloatSpec = FloatSpec()) -> FloatSpec
                 if len(parts) != 2:
                     raise ValueError(f'{val!r} is not a valid float offset, must be of the form X,Y, for example: 2,-1')
                 try:
-                    x_offset, y_offset = int(parts[0]), int(parts[1])
+                    x_offset, y_offset = float(parts[0]), float(parts[1])
                 except ValueError:
-                    raise ValueError(f'{val!r} is not a valid float offset, the offsets must be whole numbers of cells') from None
-                ans = ans._replace(x_offset=x_offset, y_offset=y_offset)
+                    raise ValueError(f'{val!r} is not a valid float offset, the offsets must be numbers of cells') from None
+                if not (math.isfinite(x_offset) and math.isfinite(y_offset)):
+                    raise ValueError(f'{val!r} is not a valid float offset, the offsets must be finite numbers of cells')
+                ans = ans._replace(x_offset=float_offset(x_offset), y_offset=float_offset(y_offset))
             case 'opacity':
                 try:
                     opacity = float(val)
@@ -376,6 +393,8 @@ def parse_float_spec(*settings: str, base: FloatSpec = FloatSpec()) -> FloatSpec
                 ans = ans._replace(title_bar=parse_spec_bool('float', key, val))
             case 'hidden':
                 ans = ans._replace(hidden=parse_spec_bool('float', key, val))
+            case 'modal':
+                ans = ans._replace(modal=parse_spec_bool('float', key, val))
             case 'border-style':
                 if (style := next((x for x in float_border_styles if x == val), None)) is None:
                     raise ValueError(f'{val!r} is not a valid border style, must be one of: {", ".join(float_border_styles)}')
@@ -417,8 +436,10 @@ def parse_float_spec(*settings: str, base: FloatSpec = FloatSpec()) -> FloatSpec
             case _:
                 raise ValueError(
                     f'{key!r} is not a valid float setting, must be one of: size, anchor, offset, opacity, focusable, title-bar, hidden,'
-                    ' border-style, border-width, border-radius, border-color, border-active-color, shadow, shadow-color, shadow-offset'
+                    ' border-style, border-width, border-radius, border-color, border-active-color, shadow, shadow-color, shadow-offset, modal'
                 )
+    if ans.modal and not ans.focusable:
+        raise ValueError('A modal floating window must be focusable, as it keeps the focus until it is closed')
     return ans
 
 
@@ -645,7 +666,7 @@ class WindowResizeDragData(NamedTuple):
     # in cells, as (x, y, width, height), when the drag started, see Tab.float_box()
     is_float: bool = False
     float_edges: int = 0
-    float_start: tuple[int, int, int, int] = (0, 0, 0, 0)
+    float_start: tuple[float, float, int, int] = (0, 0, 0, 0)
 
 
 class WindowResizeDrag(NamedTuple):
@@ -656,6 +677,8 @@ class WindowResizeDrag(NamedTuple):
     initial_y: float = 0
     last_step_x: float = 0
     last_step_y: float = 0
+    # Set once the pointer has moved far enough for a floating window being moved to follow it
+    float_move_started: bool = False
     tab_id: int = 0
     data: WindowResizeDragData = WindowResizeDragData()
 

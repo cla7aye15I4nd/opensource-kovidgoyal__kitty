@@ -5,14 +5,15 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
 from unittest.mock import Mock, patch
 
+from kitty.cli_stub import SaveAsSessionOptions
 from kitty.launch import parse_launch_args
 from kitty.layout.base import float_region, outer_region_of
 from kitty.layout.base import region as make_region
 from kitty.layout.interface import Stack, Tall
 from kitty.tabs import DetachedGroup
 from kitty.tabs import Tab as RealTab
-from kitty.types import FloatEdges, FloatSpec, parse_float_spec
-from kitty.window import EdgeWidths
+from kitty.types import FloatEdges, FloatSpec, float_offset, parse_float_spec
+from kitty.window import EdgeWidths, SerializedChild
 from kitty.window import Window as RealWindow
 from kitty.window_list import WindowGroup, reset_group_id_counter
 
@@ -32,6 +33,19 @@ def add_float(layout, windows, win_id, size='50%x50%', anchor='center', offset='
 
 def region_of(w):
     return rect(outer_region_of(w.geometry))
+
+
+class SessionWindow(CountingWindow):
+    last_focused_at = 1.0
+
+    def serialized_child(self, ser_opts: SaveAsSessionOptions) -> SerializedChild:
+        return SerializedChild()
+
+    def cwd_for_serialization(self, serialized: SerializedChild) -> str:
+        return '/tmp'
+
+    def as_launch_command(self, ser_opts, cwd, is_overlay=False, extra_launch_args=(), serialized=None):
+        return ['launch', f'--title=w{self.id}', *extra_launch_args, 'sh']
 
 
 class TestFloats(BaseTest):
@@ -64,6 +78,11 @@ class TestFloats(BaseTest):
             FloatSpec('top-left', 80, False, 24, False, 2, -1, False, 0.5, True),
         )
         self.ae(parse_float_spec('size=80X25%').size_as_string, '80x25%')
+        # Offsets can be fractional, with enough precision for an exact position in pixels
+        spec = parse_float_spec('offset=1.5,-0.25')
+        self.ae((spec.x_offset, spec.y_offset), (1.5, -0.25))
+        self.ae(spec.as_spec_string, 'offset=1.5,-0.25')
+        self.ae(parse_float_spec('offset=2.0,0.12345').offset_as_string, '2,0.123')
         # later settings override earlier ones, keys can use underscores
         expected = FloatSpec(width=2, width_is_percent=False, height=3, height_is_percent=False)
         self.ae(parse_float_spec('size=1x1 title_bar=y', 'size=2x3 title-bar=false'), expected)
@@ -77,8 +96,9 @@ class TestFloats(BaseTest):
             'size=1.5x10',
             'size=10x10x10',
             'offset=1',
-            'offset=1.5,2',
             'offset=a,b',
+            'offset=nan,1',
+            'offset=1,inf',
             'opacity=1.5',
             'opacity=-0.1',
             'opacity=nan',
@@ -100,6 +120,10 @@ class TestFloats(BaseTest):
             'shadow-offset=1',
             'shadow-offset=1,2,3',
             'shadow-offset=1.5,2',
+            'modal=maybe',
+            # A modal window keeps the focus, so it must be able to take it
+            'modal=yes focusable=no',
+            'focusable=no modal=yes',
         ):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 parse_float_spec(bad)
@@ -141,6 +165,7 @@ class TestFloats(BaseTest):
                 'shadow_color': '#000000',
                 'shadow_opacity': 0.4,
                 'shadow_offset': '0,0',
+                'modal': False,
                 'spec': 'size=40x50% anchor=bottom offset=-3,2 opacity=0.75 focusable=no title-bar=yes',
             },
         )
@@ -151,6 +176,14 @@ class TestFloats(BaseTest):
         opts = parse_launch_args(parse_float_spec().as_launch_args('os-window'))[0]
         self.ae(opts.type, 'float-os-window')
         self.ae(parse_float_spec(*opts.float_spec), FloatSpec())
+        # Modal windows
+        spec = parse_float_spec('size=10x5 modal=yes')
+        self.assertTrue(spec.modal)
+        self.assertFalse(FloatSpec().modal)
+        self.ae(spec.as_spec_string, 'size=10x5 modal=yes')
+        self.assertTrue(spec.as_dict()['modal'])
+        self.ae(parse_float_spec(*parse_launch_args(spec.as_launch_args('tab'))[0].float_spec), spec)
+        self.assertFalse(parse_float_spec('modal=yes', 'modal=no focusable=no').modal)
         opts = parse_launch_args(['--float-spec', 'size=10x5', '--float-spec', 'anchor=top'])[0]
         self.ae(parse_float_spec(*opts.float_spec), parse_float_spec('size=10x5 anchor=top'))
 
@@ -165,6 +198,8 @@ class TestFloats(BaseTest):
         self.ae(region('10x5', 'top-left'), (0, 0, w, h))
         self.ae(region('10x5', 'top-left', '2,1'), (2 * CELL_WIDTH, CELL_HEIGHT, 2 * CELL_WIDTH + w, CELL_HEIGHT + h))
         self.ae(region('10x5', 'bottom-right'), (1000 - w, 600 - h, 1000, 600))
+        # Fractional offsets are rounded to the nearest pixel
+        self.ae(region('10x5', 'top-left', '2.5,1.26'), (25, 25, 25 + w, 25 + h))
         self.ae(region('10x5', 'bottom-right', '-1,-1'), (1000 - w - CELL_WIDTH, 600 - h - CELL_HEIGHT, 1000 - CELL_WIDTH, 600 - CELL_HEIGHT))
         self.ae(region('10x5', 'top'), ((1000 - w) // 2, 0, (1000 - w) // 2 + w, h))
         self.ae(region('10x5', 'left'), (0, (600 - h) // 2, w, (600 - h) // 2 + h))
@@ -491,16 +526,9 @@ class TestFloats(BaseTest):
             self.assertIsNone(target(tab, 1, f, 0, 0))
 
     def test_session_round_trip(self):
-        from kitty.cli_stub import SaveAsSessionOptions
         from kitty.launch import dock_spec_from_opts
         from kitty.session import parse_session
         from kitty.types import parse_dock_spec
-
-        class SessionWindow(CountingWindow):
-            cwd_for_serialization = '/tmp'
-
-            def as_launch_command(self, ser_opts, cwd, is_overlay=False, extra_launch_args=()):
-                return ['launch', f'--title=w{self.id}', *extra_launch_args, 'sh']
 
         q = make_layout(Tall)
         windows = make_windows(q, 0)
@@ -515,12 +543,29 @@ class TestFloats(BaseTest):
         q.add_window(windows, SessionWindow(10), floating=specs[10], dock_owner=owner)
         q.add_window(windows, SessionWindow(11), floating=specs[11])
         q.add_window(windows, SessionWindow(12), dock=dock)
+        # Modal windows are not saved, nor are overlays over them
+        q.add_window(windows, SessionWindow(13), floating=parse_float_spec('modal=yes'), dock_owner=owner)
+        q.add_window(windows, SessionWindow(14), overlay_for=13)
+        self.assertIs(windows.group_for_window(14), windows.group_for_window(13))
+        q.add_window(windows, SessionWindow(15), floating=parse_float_spec('modal=yes'))
         tab = SimpleNamespace(windows=windows, enabled_layouts=['tall'], _current_layout_name='tall', name='t', serialize_layout_state_for_session=dict)
         lines = RealTab.serialize_state_as_session(cast(RealTab, tab), '', None, SaveAsSessionOptions())
         text = '\n'.join(lines)
         # The window float is written right after its owner
         titles = [line.split()[1] for line in lines if line.startswith('launch')]
         self.ae(titles, ['--title=w1', '--title=w2', '--title=w10', '--title=w12', '--title=w11'])
+
+        def focused_title(lines):
+            i = lines.index('focus')
+            return lines[i - 1].split()[1]
+
+        # When a modal window has the focus, the window that had it before is focused
+        windows.set_active_window_group_for(1)
+        windows.set_active_window_group_for(15)
+        self.ae(windows.active_window.id, 15)
+        self.ae(focused_title(RealTab.serialize_state_as_session(cast(RealTab, tab), '', None, SaveAsSessionOptions())), '--title=w1')
+        windows.set_active_window_group_for(2)
+        self.ae(focused_title(RealTab.serialize_state_as_session(cast(RealTab, tab), '', None, SaveAsSessionOptions())), '--title=w2')
         (session,) = parse_session(text, self.set_options({'tab_bar_style': 'hidden'}))
         opts = {w.launch_spec.opts.window_title: w.launch_spec.opts for w in session.tabs[-1].windows}
         self.ae(opts['w10'].type, 'float-window')
@@ -532,6 +577,148 @@ class TestFloats(BaseTest):
         # Session files written by older versions of kitty can still be read
         (session,) = parse_session('launch --type=window-dock --dock-edge=top --dock-size=3 --dock-skip-focus sh', self.set_options({}))
         self.ae(dock_spec_from_opts(session.tabs[-1].windows[-1].launch_spec.opts), parse_dock_spec('edge=top size=3 focusable=no'))
+
+    def test_save_session_focus_in_os_window_groups(self):
+        from kitty.session import parse_session
+        from kitty.tabs import TabManager as RealTabManager
+        from kitty.types import parse_dock_spec
+
+        class SessionTab(OSWindowTab):
+            serialize_state_as_session = RealTab.serialize_state_as_session
+            serialize_layout_state_for_session = dict
+            _current_layout_name = 'tall'
+
+        self.patch_c_calls()
+        ser_opts = SaveAsSessionOptions()
+        ser_opts.os_window_geometry = False
+        opts = self.set_options({'tab_bar_style': 'hidden'})
+        for kind in ('float', 'dock'):
+            tm = OSWindowTabManager()
+            tm.wm_class = tm.wm_name = ''
+            first, second = SessionTab(tm, 101), SessionTab(tm, 102)
+            first_window, second_window = SessionWindow(1), SessionWindow(2)
+            first.current_layout.add_window(first.windows, first_window)
+            second.current_layout.add_window(second.windows, second_window)
+            tm.active_tab = second
+            tm.sync_os_window_docks()
+            focused, other = SessionWindow(10), SessionWindow(11)
+            for w, edge in ((focused, 'top'), (other, 'bottom')):
+                if kind == 'float':
+                    second.current_layout.add_window(second.windows, w, floating=FloatSpec(), os_window_dock=True)
+                else:
+                    second.current_layout.add_window(second.windows, w, dock=parse_dock_spec(f'edge={edge} size=3'), os_window_dock=True)
+            second.windows.set_active_window_group_for(focused)
+            self.assertIs(second.active_window, focused)
+            os_titles = ['w11', 'w10'] if kind == 'float' else ['w10', 'w11']
+            for match, titles, tab_idx, title in (
+                # The OS window groups are written in the active tab, so that the focus is restored to them
+                (None, [['w1'], ['w2', *os_titles]], '1', 'w10'),
+                # The active tab is not saved, the focused OS window group keeps the focus in the tab it is written in
+                (frozenset((first_window, focused)), [['w1', 'w10']], '0', 'w10'),
+                # The focused OS window group is not saved, the group focused before it gets the focus
+                (frozenset((first_window, second_window, other)), [['w1'], ['w2', 'w11']], '1', 'w11'),
+                # The active tab has no windows of its own to save, so the OS window groups go into the first tab
+                (frozenset((first_window, other)), [['w1', 'w11']], '0', 'w1'),
+            ):
+                with self.subTest(kind=kind, titles=titles):
+                    lines = RealTabManager.serialize_state_as_session(cast(RealTabManager, tm), '', match, ser_opts, is_first=True)
+                    (session,) = parse_session('\n'.join(lines), opts)
+                    self.ae([[w.launch_spec.opts.window_title for w in t.windows] for t in session.tabs], titles)
+                    self.ae(session.focus_tab_spec, tab_idx)
+                    restored_tab = session.tabs[int(tab_idx)]
+                    self.assertGreaterEqual(restored_tab.active_window_idx, 0)
+                    self.ae(restored_tab.windows[restored_tab.active_window_idx].launch_spec.opts.window_title, title)
+
+    def test_save_session_focus_fallbacks(self):
+        from kitty.session import parse_session
+        from kitty.tabs import TabManager as RealTabManager
+
+        class SessionTab(OSWindowTab):
+            serialize_state_as_session = RealTab.serialize_state_as_session
+            serialize_layout_state_for_session = dict
+            _current_layout_name = 'tall'
+
+        self.patch_c_calls()
+        ser_opts = SaveAsSessionOptions()
+        ser_opts.os_window_geometry = False
+        opts = self.set_options({'tab_bar_style': 'hidden'})
+
+        def focused_windows(match):
+            lines = RealTabManager.serialize_state_as_session(cast(RealTabManager, tm), '', match, ser_opts, is_first=True)
+            (session,) = parse_session('\n'.join(lines), opts)
+            return session.focus_tab_spec, [
+                t.windows[t.active_window_idx].launch_spec.opts.window_title if t.active_window_idx >= 0 else '' for t in session.tabs
+            ]
+
+        tm = OSWindowTabManager()
+        tm.wm_class = tm.wm_name = ''
+        tabs = [SessionTab(tm, 101 + i) for i in range(3)]
+        w1, w3, w2, w4 = SessionWindow(1), SessionWindow(3), SessionWindow(2), SessionWindow(4)
+        tabs[0].current_layout.add_window(tabs[0].windows, w1)
+        tabs[1].current_layout.add_window(tabs[1].windows, w3)
+        tabs[2].current_layout.add_window(tabs[2].windows, w2)
+        tm.active_tab = tabs[2]
+        tm.sync_os_window_docks()
+        scratch, focused = SessionWindow(10), SessionWindow(11)
+        for w in (scratch, focused):
+            tabs[2].current_layout.add_window(tabs[2].windows, w, floating=FloatSpec(), os_window_dock=True)
+        tabs[2].current_layout.add_window(tabs[2].windows, w4)
+        # Hiding a focused float puts it at the top of the focus history, it
+        # does not get the focus when the focused window is not saved
+        tabs[2].windows.set_active_window_group_for(w2)
+        tabs[2].windows.set_active_window_group_for(scratch)
+        tabs[2].windows.set_float_hidden(tabs[2].windows.group_for_window(scratch), True)
+        self.assertIs(tabs[2].active_window, w2)
+        self.ae(focused_windows(frozenset((w4, scratch))), ('0', ['w4']))
+        # The OS window floats saved in a tab that is not the active tab do not
+        # take the focus from its own windows, unless it becomes the focused tab
+        tabs[2].windows.set_active_window_group_for(focused)
+        self.assertIs(tabs[2].active_window, focused)
+        w1.last_focused_at, w3.last_focused_at, focused.last_focused_at = 1, 3, 2
+        self.ae(focused_windows(frozenset((w1, w3, focused))), ('1', ['w1', 'w3']))
+        w3.last_focused_at = 1
+        self.ae(focused_windows(frozenset((w1, w3, focused))), ('0', ['w11', 'w3']))
+
+    def test_apply_session_os_window_focus(self):
+        from kitty.tabs import TabManager as RealTabManager
+
+        class FocusTab(OSWindowTab):
+            set_active_window = RealTab.set_active_window
+            raise_float = RealTab.raise_float
+            session_os_window_focus_id = 0
+
+        class FocusTabManager(OSWindowTabManager):
+            apply_session_os_window_focus = RealTabManager.apply_session_os_window_focus
+
+        self.patch_c_calls()
+        tm = FocusTabManager()
+        old, t1, t2 = FocusTab(tm, 100, 9), FocusTab(tm, 101, 1), FocusTab(tm, 102, 2)
+        tm.active_tab = t1
+        tm.sync_os_window_docks()
+        # While a session is loaded the OS window floats are in the active tab, not the tab being loaded
+        f, hidden = CountingWindow(10), CountingWindow(11)
+        t1.current_layout.add_window(t1.windows, f, floating=FloatSpec(), os_window_dock=True)
+        t1.current_layout.add_window(t1.windows, hidden, floating=parse_float_spec('hidden=yes'), os_window_dock=True)
+        t1.windows.set_active_window_group_for(t1.windows.id_map[1])
+        t2.session_os_window_focus_id = f.id
+        old.session_os_window_focus_id = hidden.id
+        tm.active_tab = t2
+        tm.sync_os_window_docks()
+        self.assertEqual(t2.active_window.id, 2)
+        tm.apply_session_os_window_focus((t1, t2))
+        self.assertIs(t2.active_window, f)
+        self.ae((t1.session_os_window_focus_id, t2.session_os_window_focus_id), (0, 0))
+        # Only the tabs added by the session are considered, and hidden floats are not focused
+        tm.active_tab = old
+        tm.sync_os_window_docks()
+        tm.apply_session_os_window_focus((t1, t2))
+        self.ae(old.active_window.id, 9)
+        t2.session_os_window_focus_id = hidden.id
+        tm.active_tab = t2
+        tm.sync_os_window_docks()
+        tm.apply_session_os_window_focus((t2,))
+        self.ae(t2.active_window.id, 2)
+        self.assertTrue(t2.windows.group_for_window(hidden).floating.hidden)
 
     def test_stacking_order(self):
         from kitty.fast_data_types import test_sort_windows_by_stacking_order as sort
@@ -560,7 +747,7 @@ class TestFloats(BaseTest):
         )
 
         def under(x, y, *floats, rects=()):
-            return test_window_under_mouse(screen, (left, right) + floats, (border,) + rects, 1000, 600, x, y)
+            return test_window_under_mouse(screen, (left, right) + floats, (border,) + rects, 1000, 600, x, y)[:2]
 
         self.ae(under(300, 300), (1, 0))
         self.ae(under(700, 300), (2, 0))
@@ -591,6 +778,22 @@ class TestFloats(BaseTest):
         # The borders of a float and of another window are never combined, the nearer one wins
         self.ae(under(503, 405, lower, rects=lower_border), (10, BOTTOM_EDGE))
         self.ae(under(501, 406, lower, rects=lower_border), (2, RIGHT_EDGE))
+
+        # Only a modal popup gets input, the mouse is blocked everywhere else
+        def blocked(x, y, modal_window_id, *floats, rects=()):
+            return test_window_under_mouse(screen, (left, right) + floats, (border,) + rects, 1000, 600, x, y, modal_window_id)[2]
+
+        self.assertFalse(blocked(500, 300, 10, lower, rects=lower_border))
+        # including its border
+        self.assertFalse(blocked(397, 300, 10, lower, rects=lower_border))
+        self.assertTrue(blocked(300, 100, 10, lower, rects=lower_border))
+        self.assertTrue(blocked(700, 100, 10, lower, rects=lower_border))
+        # and the borders of other windows
+        self.assertTrue(blocked(500, 100, 10, lower))
+        self.assertTrue(blocked(500, 300, 10, lower, upper))
+        # Nothing is blocked without a modal popup, or when it is not in the tab
+        self.assertFalse(blocked(300, 100, 0, lower))
+        self.assertFalse(blocked(300, 100, 99, lower))
 
     def test_float_borders(self):
         from kitty.borders import BorderColor, Borders
@@ -702,7 +905,7 @@ class TestFloats(BaseTest):
         tab = SimpleNamespace(os_window_id=1, id=2, windows=windows)
         with patch('kitty.tabs.set_floating_windows') as sfw:
             RealTab.update_floating_windows(cast(RealTab, tab))
-        sfw.assert_called_once_with(1, 2, ((owner_float.id, 1), (tab_float.id, 0.5), (overlay.id, 0.5)))
+        sfw.assert_called_once_with(1, 2, ((owner_float.id, 1), (tab_float.id, 0.5), (overlay.id, 0.5)), 0)
 
     def make_float_tab(self, num_windows=1):
         class FakeTab(SimpleNamespace):
@@ -720,6 +923,8 @@ class TestFloats(BaseTest):
             'set_float_box',
             'resize_float',
             'drag_float',
+            'move_float_by_pixels',
+            'end_float_move',
             'drag_resize_target_windows',
             'move_window',
             'toggle_float_focus',
@@ -747,16 +952,18 @@ class TestFloats(BaseTest):
         f = self.add_tab_float(tab, 10)
         fg = windows.group_for_window(f)
         w, h = 10 * CELL_WIDTH + 2 * DECORATION, 5 * CELL_HEIGHT + 2 * DECORATION
-        self.ae(tab.float_box(fg), (round((1000 - w) // 2 / CELL_WIDTH), round((600 - h) // 2 / CELL_HEIGHT), 10, 5))
+        # The position is exact, in fractions of a cell
+        self.ae(tab.float_box(fg), (float_offset((1000 - w) // 2 / CELL_WIDTH), float_offset((600 - h) // 2 / CELL_HEIGHT), 10, 5))
         # Setting the box makes the placement absolute
         self.assertTrue(tab.set_float_box(fg, 2, 3, 20, 4))
         self.ae(fg.floating, parse_float_spec('anchor=top-left size=20x4 offset=2,3'))
         self.ae(region_of(f), (2 * CELL_WIDTH, 3 * CELL_HEIGHT, 2 * CELL_WIDTH + 206, 3 * CELL_HEIGHT + 86))
         self.ae(tab.float_box(fg), (2, 3, 20, 4))
         self.assertFalse(tab.set_float_box(fg, 2, 3, 20, 4))
-        # The float is kept inside its area
+        # The float is kept inside its area, flush with its edges
         tab.set_float_box(fg, 1000, 1000, 10, 5)
-        self.ae(tab.float_box(fg), ((1000 - w) // CELL_WIDTH, (600 - h) // CELL_HEIGHT, 10, 5))
+        self.ae(tab.float_box(fg), (float_offset((1000 - w) / CELL_WIDTH), float_offset((600 - h) / CELL_HEIGHT), 10, 5))
+        self.ae(region_of(f)[2:], (1000, 600))
         tab.set_float_box(fg, -5, -5, 1000, 1000)
         self.ae(tab.float_box(fg), (0, 0, (1000 - 2 * DECORATION) // CELL_WIDTH, (600 - 2 * DECORATION) // CELL_HEIGHT))
         # The title bar is not part of the height
@@ -793,7 +1000,7 @@ class TestFloats(BaseTest):
         self.ae(drag(BOTTOM_EDGE, 0, 500), (10, 10, 20, (600 - 2 * DECORATION - 10 * CELL_HEIGHT) // CELL_HEIGHT))
         self.ae(drag(RIGHT_EDGE | BOTTOM_EDGE, 500, 500)[:2], (10, 10))
         # Moving is limited to the area
-        self.ae(drag(0, -100, 1000), (0, (600 - 10 * CELL_HEIGHT - 2 * DECORATION) // CELL_HEIGHT, 20, 10))
+        self.ae(drag(0, -100, 1000), (0, (600 - 10 * CELL_HEIGHT - 2 * DECORATION) / CELL_HEIGHT, 20, 10))
         # Grabbing a float focuses and raises it and records where it was
         windows.set_active_window_group_for(other)
         self.ae(windows.tab_floats[-1].id, windows.group_for_window(other).id)
@@ -816,6 +1023,387 @@ class TestFloats(BaseTest):
         self.assertIs(windows.active_window, f)
         tab.set_active_window(f)
         self.assertIs(windows.tab_floats[-1], fg)
+
+    def test_modal_popups(self):
+        from kitty.borders import BorderColor, float_rects
+
+        tab, q, windows = self.make_float_tab(2)
+        first, second = windows.all_windows[:2]
+        tab.set_active_window(second)
+        other_float = self.add_tab_float(tab, 9)
+        tab.set_active_window(second)
+
+        def add_popup(win_id, owner=None):
+            w = CountingWindow(win_id)
+            w.tabref = lambda: tab
+            w.is_modal_popup = True
+            q.add_window(windows, w, floating=parse_float_spec('size=10x5'), dock_owner=owner)
+            tab.relayout()
+            return w
+
+        popup = add_popup(10, windows.group_for_window(second))
+        self.assertIs(windows.active_window, popup)
+        self.assertIs(windows.modal_window, popup)
+        # The popup keeps the focus, nothing else can be focused or raised over it
+        for w in (first, second, other_float):
+            tab.set_active_window(w)
+            self.assertIs(windows.active_window, popup)
+        self.assertFalse(windows.set_active_group_idx(0))
+        windows.make_previous_group_active()
+        self.assertIs(windows.active_window, popup)
+        self.assertIs(windows.tab_floats[-1], windows.group_for_window(other_float))
+        # The rendering code is told which window is modal
+        with patch('kitty.tabs.set_floating_windows') as sfw:
+            RealTab.update_floating_windows(cast(RealTab, tab))
+        self.ae(sfw.call_args.args[3], popup.id)
+        # A hidden popup is not modal, it cannot be seen, until it is shown again
+        pg = windows.group_for_window(popup)
+        self.assertTrue(windows.set_float_hidden(pg, True))
+        self.assertIsNone(windows.modal_window)
+        tab.set_active_window(first)
+        self.assertIs(windows.active_window, first)
+        self.assertTrue(windows.set_float_hidden(pg, False))
+        self.assertIs(windows.modal_window, popup)
+        self.assertIs(windows.active_window, popup)
+        # A popup over a popup takes the focus and gives it back when it is closed
+        nested = add_popup(11)
+        self.assertIs(windows.active_window, nested)
+        self.assertIs(windows.modal_window, nested)
+        tab.set_active_window(popup)
+        self.assertIs(windows.active_window, nested)
+        windows.remove_window(nested)
+        self.assertIs(windows.active_window, popup)
+        self.assertIs(windows.modal_window, popup)
+        # When the popup is closed, the focus returns to the window that had it before
+        windows.remove_window(popup)
+        self.assertIsNone(windows.modal_window)
+        self.assertIs(windows.active_window, second)
+        tab.set_active_window(first)
+        self.assertIs(windows.active_window, first)
+        # A popup is no longer modal once the window it floats over is closed, the tab closes it
+        popup = add_popup(12, windows.group_for_window(first))
+        self.assertIs(windows.modal_window, popup)
+        windows.remove_window(first)
+        self.assertIsNone(windows.modal_window)
+        windows.remove_window(popup)
+        tab.set_active_window(second)
+        self.assertIs(windows.active_window, second)
+        # The border of a popup is drawn in the bell color while it flashes
+        popup = add_popup(13)
+        popup.os_window_id, popup.needs_attention = 1, False
+        pg = windows.group_for_window(popup)
+        frame = next(r for r in float_rects(pg, True, True, 0) if r.is_frame)
+        self.assertNotEqual(frame.color, BorderColor.bell)
+        popup.border_flash_on = True
+        frame = next(r for r in float_rects(pg, True, True, 0) if r.is_frame)
+        self.ae(frame.color, BorderColor.bell)
+
+    def test_modal_windows_in_sessions(self):
+        from kitty.tabs import TabManager as RealTabManager
+
+        tab, q, windows = self.make_float_tab(2)
+        first, second = windows.all_windows[:2]
+        tm = SimpleNamespace(deferred_modal_window_ids=None)
+        tm.make_windows_modal = RealTabManager.make_windows_modal.__get__(tm)
+        tab.tab_manager_ref = lambda: tm
+        for name in ('startup', 'init_modal_state'):
+            setattr(tab, name, getattr(RealTab, name).__get__(tab))
+        relayout = Mock(side_effect=tab.relayout)
+        tab.relayout = relayout
+        boss = SimpleNamespace(window_id_map=windows.id_map)
+        boss_patch = patch('kitty.tabs.get_boss', return_value=boss)
+        boss_patch.start()
+        self.addCleanup(boss_patch.stop)
+        added = []
+
+        def add(win_id, spec=None, overlay_for=None):
+            w = CountingWindow(win_id)
+            w.tabref = lambda: tab
+            tab.init_modal_state(w, spec, overlay_for)
+            q.add_window(windows, w, floating=spec, overlay_for=overlay_for)
+            added.append(w)
+            return w
+
+        def fake_startup(session_tab):
+            # A modal window followed by another window and focusing a window, as in a session file
+            add(10, parse_float_spec('size=10x5 modal=yes'))
+            self.assertFalse(added[0].is_modal_popup)
+            self.assertIsNone(windows.modal_window)
+            add(11, parse_float_spec('size=10x5'))
+            self.assertIs(windows.active_window, added[1])
+            tab.set_active_window(first)
+            self.assertIs(windows.active_window, first)
+
+        tab._startup = fake_startup
+        tab.startup(SimpleNamespace())
+        # Once the session is loaded the modal window takes the focus and keeps it
+        popup = added[0]
+        self.assertTrue(popup.is_modal_popup)
+        self.assertIsNone(tm.deferred_modal_window_ids)
+        self.assertIs(windows.modal_window, popup)
+        self.assertIs(windows.active_window, popup)
+        relayout.assert_called()
+        tab.set_active_window(second)
+        self.assertIs(windows.active_window, popup)
+        # Outside of loading a session, modal windows are modal immediately
+        nested = add(12, parse_float_spec('size=10x5 modal=yes'))
+        self.assertTrue(nested.is_modal_popup)
+        self.assertIs(windows.active_window, nested)
+        self.assertFalse(add(13, parse_float_spec('size=10x5')).is_modal_popup)
+        self.assertIs(windows.active_window, nested)
+        # Overlays over a modal window are modal, as they get the input of the modal group
+        overlay = add(14, overlay_for=nested.id)
+        self.assertTrue(overlay.is_modal_popup)
+        self.assertIs(windows.modal_window, overlay)
+        self.assertFalse(add(15, overlay_for=first.id).is_modal_popup)
+        # Modal windows closed while the session is loaded are ignored
+        for w in (overlay, nested, popup):
+            windows.remove_window(w)
+        self.assertIsNone(windows.modal_window)
+
+        def startup_closing_modal(session_tab):
+            w = add(16, parse_float_spec('size=10x5 modal=yes'))
+            windows.remove_window(w)
+
+        tab._startup = startup_closing_modal
+        tab.startup(SimpleNamespace())
+        self.assertIsNone(windows.modal_window)
+        self.assertFalse(added[-1].is_modal_popup)
+
+        # Overlays over modal windows created while the session is loaded are modal too
+        def startup_with_overlay(session_tab):
+            add(17, overlay_for=add(16, parse_float_spec('size=10x5 modal=yes')).id)
+
+        tab._startup = startup_with_overlay
+        tab.startup(SimpleNamespace())
+        self.assertTrue(added[-1].is_modal_popup)
+        self.assertIs(windows.modal_window, added[-1])
+        for w in reversed(added[-2:]):
+            windows.remove_window(w)
+        self.assertIsNone(windows.modal_window)
+        # The deferral is done even if loading the session fails, and the tab is laid out
+        relayout.reset_mock()
+
+        def failing_startup(session_tab):
+            add(18, parse_float_spec('size=10x5 modal=yes'))
+            raise ValueError('failed')
+
+        tab._startup = failing_startup
+        with self.assertRaises(ValueError):
+            tab.startup(SimpleNamespace())
+        self.assertIsNone(tm.deferred_modal_window_ids)
+        self.assertIs(windows.modal_window, added[-1])
+        relayout.assert_called()
+
+    def test_modal_os_window_float_keeps_focus_in_every_tab(self):
+        reset_group_id_counter()
+        tm = OSWindowTabManager()
+        t1, t2 = OSWindowTab(tm, 101, 1, 2), OSWindowTab(tm, 102, 3)
+        c_calls = self.patch_c_calls()
+
+        def switch_to(tab):
+            tm.active_tab = tab
+            tm.sync_os_window_docks()
+
+        switch_to(t1)
+        f = CountingWindow(10)
+        f.is_modal_popup = True
+        t1.current_layout.add_window(t1.windows, f, floating=parse_float_spec('size=10x5 modal=yes'), os_window_dock=True)
+        self.assertIs(t1.active_window, f)
+        switch_to(t2)
+        self.assertIs(t2.windows.modal_window, f)
+        self.assertIs(t2.active_window, f)
+        c_calls['set_active_window'].assert_called_with(1, 102, 10)
+        t2.windows.set_active_window_group_for(3)
+        self.assertIs(t2.active_window, f)
+        switch_to(t1)
+        self.assertIs(t1.active_window, f)
+
+    def test_detached_modal_float_is_not_modal(self):
+        tab, q, windows = self.make_float_tab()
+        tab.post_window_removal_update = Mock()
+        for name in ('remove_window', 'detach_window'):
+            setattr(tab, name, getattr(RealTab, name).__get__(tab))
+        m = self.add_tab_float(tab, 10, 'size=10x5 modal=yes')
+        m.is_modal_popup = True
+        self.assertIs(windows.modal_window, m)
+        with patch('kitty.tabs.detach_window'), patch('kitty.tabs.get_boss'):
+            detached = tab.detach_window(m)
+        # It becomes a normal window when attached again
+        self.ae(detached.windows, (m,))
+        self.assertFalse(m.is_modal_popup)
+
+    def test_modal_launch_takes_focus(self):
+        from kitty.launch import is_modal_launch
+
+        def modal(*args):
+            return is_modal_launch(parse_launch_args(list(args))[0])
+
+        self.assertTrue(modal('--type=float-tab', '--float-spec=modal=yes'))
+        self.assertTrue(modal('--type=float-os-window', '--float-spec', 'size=10x5', '--float-spec', 'modal=y'))
+        self.assertFalse(modal('--type=float-tab'))
+        self.assertFalse(modal('--type=window', '--float-spec=modal=yes'))
+        # Invalid settings are reported when the window is created
+        self.assertFalse(modal('--type=float-tab', '--float-spec=modal=yes focusable=no'))
+
+    def test_close_confirmation_counts_modal_windows(self):
+        from kitty.boss import Boss
+
+        def window(cmd, is_kitty_popup=False):
+            return SimpleNamespace(
+                is_modal_popup=True, is_kitty_popup=is_kitty_popup, has_running_program=True, child=SimpleNamespace(foreground_cmdline=[cmd])
+            )
+
+        boss = SimpleNamespace()
+        msg = Boss.close_windows_with_confirmation_msg.__get__(boss)
+        # kitty's own popups ask questions, they are not programs whose work would be lost
+        self.ae(msg([window('kitten', True)]), ('', 0))
+        # Programs in modal windows created by launch are
+        self.ae(msg([window('kitten', True), window('vim')])[1], 1)
+
+    def test_modal_popup_quit_and_menu_actions(self):
+        from kitty.boss import Boss
+        from kitty.fast_data_types import IMPERATIVE_CLOSE_REQUESTED, NO_CLOSE_REQUESTED, QUIT_CAUSE_NONE, QUIT_CAUSE_OS_REQUEST
+
+        tab, q, windows = self.make_float_tab()
+        popup = CountingWindow(10)
+        popup.tabref = lambda: tab
+        popup.is_modal_popup = True
+        q.add_window(windows, popup, floating=parse_float_spec('size=10x5'))
+        tab.relayout()
+        self.assertIs(windows.modal_window, popup)
+
+        class TM(SimpleNamespace):
+            def __iter__(self):
+                return iter((self.active_tab,))
+
+        tm = TM(active_tab=tab)
+        boss = SimpleNamespace(
+            os_window_map={1: tm},
+            active_tab_manager=tm,
+            active_window=popup,
+            quit_confirmed=False,
+            _call_on_quit_watchers=lambda data: True,
+            save_session_if_logging_out=lambda: None,
+            handle_quit_confirmation=lambda confirmed: None,
+        )
+        blocked, combined, confirms, requests = [], [], [], []
+        boss.modal_input_blocked = blocked.append
+        boss.combine = combined.append
+
+        def confirm(*a, **kw):
+            confirms.append(a)
+            return SimpleNamespace(id=99)
+
+        boss.confirm = confirm
+        boss.modal_popup_in = Boss.modal_popup_in.__get__(boss)
+        quit = Boss.quit.__get__(boss)
+        menu_action = Boss.user_menu_action.__get__(boss)
+
+        def run_quit(num_running, cause=QUIT_CAUSE_NONE):
+            boss.close_windows_with_confirmation_msg = lambda windows, active_window: ('', num_running)
+            with (
+                patch('kitty.boss.current_application_quit_cause', return_value=cause),
+                patch('kitty.boss.current_application_quit_request', return_value=NO_CLOSE_REQUESTED),
+                patch('kitty.boss.set_application_quit_request', side_effect=lambda *a: requests.append(a[0])),
+            ):
+                quit()
+
+        self.addCleanup(self.set_options)
+        self.set_options({'confirm_os_window_close': (-1, False)})
+        # Quitting needs no confirmation, it is done
+        run_quit(0)
+        self.ae(requests, [IMPERATIVE_CLOSE_REQUESTED])
+        self.ae(blocked, [])
+        # A confirmation cannot be shown over the popup, quitting is refused and the popup flashes
+        requests.clear()
+        run_quit(1)
+        self.ae(requests, [NO_CLOSE_REQUESTED])
+        self.ae(blocked, [popup.id])
+        self.ae(confirms, [])
+        # A quit requested by the OS, as for logging out, is not refused, its confirmation is shown
+        requests.clear()
+        blocked.clear()
+        run_quit(1, QUIT_CAUSE_OS_REQUEST)
+        self.ae(len(confirms), 1)
+        self.ae(blocked, [])
+        self.assertNotIn(NO_CLOSE_REQUESTED, requests)
+        # The actions of the macOS global menu that act on the popup are done, others are blocked
+        with patch('kitty.boss.current_focused_os_window_id', return_value=1):
+            menu_action('copy_to_clipboard')
+            menu_action('new_tab')
+            menu_action('combine : copy_to_clipboard : new_window')
+        self.ae(combined, ['copy_to_clipboard'])
+        self.ae(blocked, [popup.id, popup.id])
+        # When no OS window has the focus, as with the about panel, menu actions are not blocked
+        with patch('kitty.boss.current_focused_os_window_id', return_value=0):
+            menu_action('new_tab')
+        self.ae(combined, ['copy_to_clipboard', 'new_tab'])
+        windows.remove_window(popup)
+        with patch('kitty.boss.current_focused_os_window_id', return_value=1):
+            menu_action('new_window')
+        self.ae(combined, ['copy_to_clipboard', 'new_tab', 'new_window'])
+
+    def test_float_title_bar_drag_threshold(self):
+        from kitty.boss import Boss
+        from kitty.types import WindowResizeDrag, WindowResizeDragData
+
+        tab, q, windows = self.make_float_tab()
+        f = self.add_tab_float(tab, 10, 'size=20x10 anchor=top-left offset=10,10')
+        fg = windows.group_for_window(f)
+        start = tab.float_box(fg)
+        left, top = region_of(f)[:2]
+        boss = SimpleNamespace(tab_for_id=lambda tab_id: tab)
+        boss.drag_resize_of_window = WindowResizeDrag(
+            is_active=True, initial_x=100, initial_y=100, data=WindowResizeDragData(horizontal_id=f.id, vertical_id=f.id, is_float=True, float_start=start)
+        )
+        update = Boss.drag_resize_update.__get__(boss)
+        # The jitter of a click does not move the window
+        update(102, 103)
+        self.ae(region_of(f)[:2], (left, top))
+        self.assertFalse(boss.drag_resize_of_window.float_move_started)
+        # Once the pointer has moved far enough, the window follows it exactly, also back to small offsets
+        update(110, 100)
+        self.ae(region_of(f)[:2], (left + 10, top))
+        update(101, 102)
+        self.ae(region_of(f)[:2], (left + 1, top + 2))
+
+    def test_move_float_by_pixels(self):
+        tab, q, windows = self.make_float_tab()
+        f = self.add_tab_float(tab, 10, 'size=20x10 anchor=top-left offset=10,10')
+        fg = windows.group_for_window(f)
+        start = (10, 10, 20, 10)
+        left, top = region_of(f)[:2]
+        # Moving follows the pointer to the pixel, without changing the spec
+        tab.move_float_by_pixels(f.id, start, 3, -2)
+        self.ae(region_of(f)[:2], (left + 3, top - 2))
+        self.ae(fg.floating, parse_float_spec('size=20x10 anchor=top-left offset=10,10'))
+        tab.move_float_by_pixels(f.id, start, 2 * CELL_WIDTH + 1, CELL_HEIGHT - 1)
+        self.ae(region_of(f)[:2], (left + 2 * CELL_WIDTH + 1, top + CELL_HEIGHT - 1))
+        # When the move ends the float stays where it was dropped, its offset is fractional
+        tab.end_float_move(f.id)
+        self.ae(fg.float_drag_offset, (0, 0))
+        self.ae(tab.float_box(fg), (12.1, 10.95, 20, 10))
+        self.ae(fg.floating, parse_float_spec('size=20x10 anchor=top-left offset=12.1,10.95'))
+        self.ae(region_of(f)[:2], (left + 2 * CELL_WIDTH + 1, top + CELL_HEIGHT - 1))
+        # Moving is limited to the area, the float can be moved flush with its edges
+        start = tab.float_box(fg)
+        tab.move_float_by_pixels(f.id, start, -10000, 10000)
+        self.ae(region_of(f)[0], 0)
+        tab.end_float_move(f.id)
+        self.ae(tab.float_box(fg), (0, (600 - 10 * CELL_HEIGHT - 2 * DECORATION) / CELL_HEIGHT, 20, 10))
+        self.ae(region_of(f)[3], 600)
+        # Moving by a cell with the keyboard keeps the fractional part
+        tab.set_float_box(fg, 3.5, 4.25, 20, 10)
+        tab.windows.set_active_window_group_for(f)
+        tab.move_window('right')
+        self.ae(tab.float_box(fg), (4.5, 4.25, 20, 10))
+        # A move that ends where it started leaves the float unchanged
+        start = tab.float_box(fg)
+        tab.move_float_by_pixels(f.id, start, 1, 1)
+        tab.move_float_by_pixels(f.id, start, 0, 0)
+        tab.end_float_move(f.id)
+        self.ae(tab.float_box(fg), start)
 
     def test_resize_and_move_floats(self):
         tab, q, windows = self.make_float_tab()
@@ -1007,8 +1595,9 @@ class TestFloats(BaseTest):
         self.ae(split_hidden_toggle(['size=10x5 hidden=toggle']), (['size=10x5'], True))
         self.ae(split_hidden_toggle(['hidden=toggle', 'hidden=no']), (['hidden=no'], False))
         self.ae(split_hidden_toggle(['hidden=no hidden=Toggle'])[1], True)
-        with self.assertRaises(ValueError):
-            split_hidden_toggle(['opacity=0.5'])
+        for bad in ('opacity=0.5', 'modal=yes', 'modal=no'):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                split_hidden_toggle([bad])
         with self.assertRaises(ValueError):
             split_hidden_toggle(['size'])
 
@@ -1046,6 +1635,14 @@ class TestFloats(BaseTest):
         run(['hidden=no'], f)
         self.assertIs(windows.active_window, f)
         self.ae(windows.tab_floats[-1], fg)
+        # Whether a window is modal cannot be changed, and a modal window must stay focusable
+        m = self.add_tab_float(tab, 12, 'size=10x5 modal=yes')
+        mg = windows.group_for_window(m)
+        for bad in (['modal=no'], ['focusable=no']):
+            with self.subTest(bad=bad), self.assertRaises(RemoteControlErrorWithoutTraceback):
+                run(bad, m)
+        self.assertTrue(tab.set_float_spec(m, parse_float_spec('size=12x5')))
+        self.ae(mg.floating, parse_float_spec('size=12x5 modal=yes'))
 
     def test_float_match_states(self):
         tab, q, windows = self.make_float_tab()
@@ -1160,3 +1757,60 @@ class TestFloats(BaseTest):
         self.assertIn('size=33.33333333%x50%', spec.as_spec_string)
         dock = parse_dock_spec('size=12.3456789%')
         self.ae(parse_dock_spec(dock.as_spec_string), dock)
+
+    def test_popup_target(self):
+        from kitty.types import parse_dock_spec
+
+        q = make_layout(Tall)
+        windows = make_windows(q, 2)
+        w1 = windows.id_map[1]
+        g0, g1 = windows.groups
+        self.ae(windows.popup_target_for(w1), (g0, False))
+        # Popups for floats and docks float over what they are attached to, so that they are above them
+        wf = add_float(q, windows, 10, owner=g1)
+        self.ae(windows.popup_target_for(wf), (g1, False))
+        tf = add_float(q, windows, 11)
+        self.ae(windows.popup_target_for(tf), (None, False))
+        d = CountingWindow(12)
+        q.add_window(windows, d, dock=parse_dock_spec('edge=left size=10'), dock_owner=g0)
+        self.ae(windows.popup_target_for(d), (g0, False))
+        windows.hosts_os_window_docks = True
+        of = CountingWindow(13)
+        q.add_window(windows, of, floating=parse_float_spec(), os_window_dock=True)
+        self.ae(windows.popup_target_for(of), (None, True))
+
+    def test_popup_sizes(self):
+        from kitty.popups import MAX_WIDTH, MIN_WIDTH, popup_for_choices, popup_for_line, rows_for_line
+
+        self.ae(rows_for_line('', 10), 1)
+        self.ae(rows_for_line('aaaa bbbb', 6), 2)
+        self.ae(rows_for_line('aaaa bbbb', 9), 1)
+        # Words longer than the width are broken
+        self.ae(rows_for_line('a' * 25, 10), 3)
+        # Only short trailing words are moved to the next row
+        self.ae(rows_for_line('a ' + 'b' * 30, 10), 4)
+        self.ae(rows_for_line('a ' + 'b' * 30, 20), 2)
+
+        def check(spec, width, height, title_bar=False):
+            self.ae((spec.width, spec.width_is_percent, spec.height, spec.height_is_percent), (width, False, height, False))
+            self.ae(spec.title_bar, title_bar)
+            self.ae(spec.opacity, 0.85)
+            self.assertIsNotNone(spec.shadow)
+            self.ae(spec.border_color, spec.border_active_color)
+
+        # An empty row above and below the message, a row between the message and the boxes and one below the boxes
+        check(popup_for_choices('Are you sure?'), MIN_WIDTH, 7)
+        check(popup_for_choices('Are you sure?', title='Close'), MIN_WIDTH, 7, True)
+        # Formatting does not take up space
+        check(popup_for_choices('\x1b[31m' + 'x' * 50 + '\x1b[m'), 56, 7)
+        check(popup_for_choices('line one\nline two\n\nline four'), MIN_WIDTH, 10)
+        long = ' '.join(['word'] * 40)
+        check(popup_for_choices(long), MAX_WIDTH, 9)
+        # Choices that do not fit in one row of boxes are wrapped onto more rows
+        choices = [f'{c}:{c} choice with a long name' for c in 'abcde']
+        spec = popup_for_choices('Choose', choices)
+        self.ae(spec.width, MAX_WIDTH)
+        self.assertGreaterEqual(spec.height, 1 + 1 + 1 + 3 * 3 + 1)
+        # The message, the prompt and an empty row
+        check(popup_for_line('Enter a name:'), MIN_WIDTH + 20, 3)
+        check(popup_for_line('Enter a name:', title='Name', extra_rows=10), MIN_WIDTH + 20, 13, True)
