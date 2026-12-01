@@ -234,6 +234,10 @@ Detailed list of changes
 - Fix selections jumping to other text when only part of the screen scrolls
   (:iss:`10930`)
 
+- OpenGL: Report the error and exit cleanly instead of crashing when the
+  driver fails to map a GPU buffer, for example when it is out of memory
+  (:iss:`10976`)
+
 - Fix various text rendering issues: pointed Hebrew and Arabic lam-alef
   ligatures being grouped with the wrong cells (:iss:`10891`), combining chars
   at the start of a soft wrapped line not being drawn (:iss:`10929`), the
@@ -288,8 +292,23 @@ Detailed list of changes
 
 - macOS: Fix notification urgency being ignored
 
+- Bash integration: Fix prompts whose last newline is inside a command
+  substitution being garbled or producing errors
+
 - macOS: Fix the Paste menu and its keyboard shortcut not working with non-text
   clipboard data when the terminal application enables enhanced paste events.
+
+- Fix the strips left at the ends of the tab bar when the window size is not a
+  multiple of the cell size being drawn in :opt:`tab_bar_margin_color` even
+  when :opt:`tab_bar_margin_width` is zero (:iss:`10977`)
+
+- Fix the strips at the ends of the tab bar next to its empty part being drawn
+  in the terminal background color instead of :opt:`tab_bar_background`, and
+  with a different tint when there is a background image
+
+- Fix the strips at the ends of the tab bar not matching tabs that end with a
+  block or powerline character, that are in reverse video, that have the same
+  background color as the tab bar or that use its default colors
 
 0.51.1 [2026-11-23]
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
