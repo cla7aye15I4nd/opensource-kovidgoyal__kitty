@@ -3,12 +3,17 @@
 package remote_file
 
 import (
+	"crypto/sha256"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/kovidgoyal/kitty/tools/utils/shlex"
 )
 
 func TestParseConnData(t *testing.T) {
@@ -131,8 +136,7 @@ func TestPythonSplitExt(t *testing.T) {
 }
 
 func TestRemoteEditFinalUpload(t *testing.T) {
-	const ssh_script = `#!/bin/sh
-for arg in "$@"; do
+	const ssh_script = `for arg in "$@"; do
     case "$arg" in
         -fN) exit 0 ;;
         check)
@@ -147,8 +151,7 @@ for arg in "$@"; do
 done
 cat "$KITTY_TEST_REMOTE_FILE"
 `
-	const editor_script = `#!/bin/sh
-printf 'edited content\n' > "$1"
+	const editor_script = `printf 'edited content\n' > "$1"
 printf '%s' "$1" > "$KITTY_TEST_EDITED_PATH"
 `
 	for _, tc := range []struct {
@@ -164,16 +167,16 @@ printf '%s' "$1" > "$KITTY_TEST_EDITED_PATH"
 		{name: "ssh_kitten_upload_failed", mode: "upload-failed", ssh_kitten: true, want_error: true, want_copy: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			directory := t.TempDir()
 			remote := filepath.Join(directory, "remote.txt")
 			ssh := filepath.Join(directory, "ssh")
 			editor := filepath.Join(directory, "editor")
 			closed := filepath.Join(directory, "closed")
-			t.Setenv("KITTY_TEST_REMOTE_FILE", remote)
-			t.Setenv("KITTY_TEST_EDITED_PATH", filepath.Join(directory, "edited-path"))
-			t.Setenv("KITTY_TEST_SSH_CLOSED", closed)
-			t.Setenv("KITTY_TEST_SSH_MODE", tc.mode)
-			for path, data := range map[string]string{remote: "original content\n", ssh: ssh_script, editor: editor_script} {
+			// Settings are embedded in the scripts rather than the environment so cases can run in parallel.
+			header := fmt.Sprintf("#!/bin/sh\nKITTY_TEST_REMOTE_FILE=%s\nKITTY_TEST_EDITED_PATH=%s\nKITTY_TEST_SSH_CLOSED=%s\nKITTY_TEST_SSH_MODE=%s\n",
+				shlex.Quote(remote), shlex.Quote(filepath.Join(directory, "edited-path")), shlex.Quote(closed), shlex.Quote(tc.mode))
+			for path, data := range map[string]string{remote: "original content\n", ssh: header + ssh_script, editor: header + editor_script} {
 				if err := os.WriteFile(path, []byte(data), 0700); err != nil {
 					t.Fatal(err)
 				}
@@ -226,5 +229,33 @@ printf '%s' "$1" > "$KITTY_TEST_EDITED_PATH"
 				t.Error("borrowed ssh kitten connection was closed")
 			}
 		})
+	}
+}
+
+func TestUploadSkipsSyncedContents(t *testing.T) {
+	dest := filepath.Join(t.TempDir(), "file")
+	write := func(data string) {
+		if err := os.WriteFile(dest, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A missing binary makes any upload attempt fail without spawning a process.
+	conn := &SSHConnectionData{IsSSHKitten: true, SSHKittenCmdline: []string{filepath.Join(filepath.Dir(dest), "missing-ssh")}}
+	master := new_control_master(conn, "/remote/file", dest)
+	write("synced")
+	master.last_synced = sha256.New()
+	master.last_synced.Write([]byte("synced"))
+	if err := master.Upload(true); err != nil {
+		t.Fatalf("upload of already synced contents was attempted: %v", err)
+	}
+	write("edited")
+	if err := master.Upload(true); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("upload of edited contents was not attempted: %v", err)
+	}
+	// A failed upload may have partially overwritten the remote, so even the
+	// previously synced contents must be uploaded again.
+	write("synced")
+	if err := master.Upload(true); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("upload after a failed upload was skipped: %v", err)
 	}
 }

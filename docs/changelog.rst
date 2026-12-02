@@ -293,7 +293,8 @@ Detailed list of changes
 - macOS: Fix notification urgency being ignored
 
 - Bash integration: Fix prompts whose last newline is inside a command
-  substitution being garbled or producing errors
+  substitution being garbled or producing errors, including when the
+  substitution contains quoted brackets
 
 - macOS: Fix the Paste menu and its keyboard shortcut not working with non-text
   clipboard data when the terminal application enables enhanced paste events.
@@ -309,6 +310,15 @@ Detailed list of changes
 - Fix the strips at the ends of the tab bar not matching tabs that end with a
   block or powerline character, that are in reverse video, that have the same
   background color as the tab bar or that use its default colors
+
+- Fix the cursor ending up below its line after a resize when the re-wrapped
+  lines below it overflow into the scrollback (:iss:`10981`)
+
+- When :doc:`editing a remote file <kittens/remote_file>`, preserve changes
+  made on the remote machine when the editor closes with no local changes to upload
+
+- Fix smooth scrolling in kittens occasionally stopping one pixel short of
+  where it should
 
 0.51.1 [2026-11-23]
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
