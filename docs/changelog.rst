@@ -314,11 +314,21 @@ Detailed list of changes
 - Fix the cursor ending up below its line after a resize when the re-wrapped
   lines below it overflow into the scrollback (:iss:`10981`)
 
+- Fix terminal output being truncated on resize with
+  :opt:`scrollback_fill_enlarged_window` enabled
+
 - When :doc:`editing a remote file <kittens/remote_file>`, preserve changes
   made on the remote machine when the editor closes with no local changes to upload
 
 - Fix smooth scrolling in kittens occasionally stopping one pixel short of
   where it should
+
+- Fix the character after a restored cursor overwriting the last cell of a
+  full row, for example after leaving a full screen program
+
+- Fix the window size shown while resizing being garbled with fonts that have
+  embedded bitmaps, such as Terminus TTF, and the glyphs of fonts with 2 or 4
+  bit embedded bitmaps being garbled (:pull:`10992`)
 
 0.51.1 [2026-11-23]
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
