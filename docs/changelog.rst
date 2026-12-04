@@ -218,6 +218,11 @@ Detailed list of changes
 - A new option :opt:`ime_preedit_style` to control how the pre-edit text of
   input methods and dictation is styled (:iss:`10739`)
 
+- A new :option:`kitty --exit-code-from-first-window` flag to have kitty exit
+  with the exit code of the program running in its first window. The choose-app
+  kitten uses it to report the exit status of programs run in kitty, with
+  :option:`--wait-exit-code <kitty +kitten choose_app --wait-exit-code>`
+
 - Remote control: Automatically remove stale sockets left behind by a killed
   kitty when using :option:`kitty --listen-on`
 
@@ -303,6 +308,10 @@ Detailed list of changes
   multiple of the cell size being drawn in :opt:`tab_bar_margin_color` even
   when :opt:`tab_bar_margin_width` is zero (:iss:`10977`)
 
+- Graphics protocol: Fix images displayed using Unicode placeholders vanishing
+  briefly when a synchronized update starts just after a virtual placement is
+  created (:iss:`11003`)
+
 - Fix the strips at the ends of the tab bar next to its empty part being drawn
   in the terminal background color instead of :opt:`tab_bar_background`, and
   with a different tint when there is a background image
@@ -329,6 +338,27 @@ Detailed list of changes
 - Fix the window size shown while resizing being garbled with fonts that have
   embedded bitmaps, such as Terminus TTF, and the glyphs of fonts with 2 or 4
   bit embedded bitmaps being garbled (:pull:`10992`)
+
+- X11: Fix text typed by text expanders such as espanso or by xdotool
+  sometimes having the wrong modifiers, for example being shifted, after
+  switching from the physical keyboard (:pull:`10993`)
+
+- X11: Honor modifiers added or cleared by a custom XKB keymap when it
+  redirects a key press or release (:iss:`1990`)
+
+- terminfo: Add the non-standard :code:`XT` boolean capability, indicating
+  support for xterm sequences such as OSC titles and mouse tracking, as used
+  by GNU screen and tmux
+
+- :doc:`Custom shaders </custom-shaders>`: Compile shaders much faster by using
+  the shader-slang compiler library via a new :file:`kitty-slangc` helper
+  program that is started once for many compilations, instead of running
+  :file:`slangc` for every compilation. Building kitty now needs the
+  shader-slang development files and a C++ compiler
+
+- Bash integration: Fix the shell started by :ref:`clone-in-kitty
+  <clone_shell>` hanging forever when ``PATH`` contains a directory with a
+  space in its name (:pull:`11004`)
 
 0.51.1 [2026-11-23]
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
