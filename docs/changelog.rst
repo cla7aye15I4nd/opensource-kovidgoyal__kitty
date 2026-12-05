@@ -146,7 +146,9 @@ Detailed list of changes
   overlay windows that cover it. Floating windows created with
   :code:`modal=yes` in :option:`launch --float-spec` are modal in the same
   way. The :ac:`close_window` action can be used to close modal windows,
-  including kitty's own popups
+  including kitty's own popups. The :ac:`command_palette` is now shown in a
+  popup floating over the tab and the :ac:`kitten` action can show kittens in
+  popups with :code:`--float-spec`
 
 - Support for **bidirectional text** (Arabic, Hebrew, etc.), with correct
   shaping, cursor movement, IME and selection on right-to-left text, see
@@ -359,6 +361,19 @@ Detailed list of changes
 - Bash integration: Fix the shell started by :ref:`clone-in-kitty
   <clone_shell>` hanging forever when ``PATH`` contains a directory with a
   space in its name (:pull:`11004`)
+
+- macOS: Fix the working directory of a different process sometimes being used
+  for new windows when the working directory of the foreground process cannot
+  be read, for example because it is running as another user (:pull:`11005`)
+
+- Fix ``kitten @ set-colors`` and other kittens crashing when parsing an
+  ``rgb:`` color whose components have different numbers of digits, such as
+  ``rgb:12/3/4`` (:pull:`11006`)
+
+- Mouse :code:`release` mappings now also work for buttons whose press starts
+  a selection, running after the selection ends. This can be used to open
+  links and move the cursor at the shell prompt without the delay of
+  :opt:`click_interval`, see :ref:`mouse_map <conf-kitty-mouse.mousemap>` (:pull:`11007`)
 
 0.51.1 [2026-11-23]
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

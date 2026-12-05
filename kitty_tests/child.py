@@ -172,6 +172,18 @@ time.sleep(300)
         c.kitty_wrappers = wrappers
         return c
 
+    def test_cwd_of_nonexistent_process(self):
+        # A failed lookup must not return the cwd of the previous one. Use a
+        # pid larger than the maximum pid on any supported OS so it can never
+        # refer to a live process.
+        ans = []
+        for pid in (os.getpid(), 2**30):
+            try:
+                ans.append(cwd_of_process(pid))
+            except (OSError, ValueError):
+                ans.append(None)
+        self.ae(ans, [os.path.realpath(os.getcwd()), None])
+
     def test_root_pid(self):
         with tempfile.TemporaryDirectory() as tdir:
             tdir = os.path.realpath(tdir)

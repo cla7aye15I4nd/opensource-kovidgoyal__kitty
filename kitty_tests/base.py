@@ -1,8 +1,10 @@
 #!/usr/bin/env python
 # License: GPL v3 Copyright: 2016, Kovid Goyal <kovid at kovidgoyal.net>
 
+import codecs
 import fcntl
 import io
+import json
 import os
 import select
 import shlex
@@ -12,12 +14,30 @@ import struct
 import sys
 import termios
 import time
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager, suppress
-from functools import wraps
+from functools import lru_cache, wraps
+from typing import NotRequired, TypedDict, cast
 from unittest import TestCase
 
+from kitty import fast_data_types
 from kitty.config import finalize_keys, finalize_mouse_mappings
-from kitty.fast_data_types import TEXT_SIZE_CODE, Cursor, HistoryBuf, LineBuf, Screen, get_options, monotonic, set_options
+from kitty.constants import read_kitty_resource
+from kitty.fast_data_types import (
+    CURSOR_BEAM,
+    CURSOR_BLOCK,
+    CURSOR_HOLLOW,
+    CURSOR_UNDERLINE,
+    NO_CURSOR_SHAPE,
+    TEXT_SIZE_CODE,
+    Cursor,
+    HistoryBuf,
+    LineBuf,
+    Screen,
+    get_options,
+    monotonic,
+    set_options,
+)
 from kitty.options.parse import merge_result_dicts
 from kitty.options.types import Options, defaults
 from kitty.options.utils import mouse_wheel_buttons
@@ -301,6 +321,175 @@ def retry_on_failure(max_attempts=max_attempts, sleep_duration=sleep_duration):
     return decorator
 
 
+def cnv(x: object) -> object:
+    if isinstance(x, memoryview):
+        x = str(x, 'utf-8')
+    return x
+
+
+def unescape_bytes(x: object) -> bytes:
+    if not isinstance(x, str):
+        raise TypeError(f'Expected an escaped byte string, got: {x!r}')
+    return codecs.escape_decode(x.encode())[0]
+
+
+# The format of the test data shared with the Go VT implementation, described
+# in kitty_tests/parser_tests.json
+
+
+class SharedTestScreen(TypedDict, total=False):
+    cols: int
+    lines: int
+    scrollback: int
+    cell_width: int
+    cell_height: int
+    options: dict[str, object]
+
+
+class SharedTestStep(TypedDict, total=False):
+    comment: str
+    screen: SharedTestScreen
+    ops: list[list[object]]
+    result: object
+    input: str
+    events: list[object]
+    lines: dict[str, str]
+    ansi: dict[str, str]
+    continued: dict[str, bool]
+    hyperlink_ids: dict[str, list[int]]
+    widths: dict[str, list[int]]
+    state: dict[str, object]
+    linebuf: str
+    history: str
+    cursor: dict[str, object]
+    cells: list[list[object]]
+    cpu_cells: list[list[object]]
+    wcswidth: dict[str, int]
+    written: str
+    written_params: list[object]
+    callbacks: dict[str, object]
+    clear_callbacks: bool
+
+
+class SharedTest(TypedDict):
+    name: str
+    screen: NotRequired[SharedTestScreen]
+    steps: list[SharedTestStep]
+
+
+def check_keys(what: str, x: object, allowed: Iterable[str]) -> None:
+    # Unknown keys are errors, so that misspelled checks do not silently pass
+    if not isinstance(x, dict):
+        raise TypeError(f'{what} must be an object, got: {x!r}')
+    if unknown := set(x) - set(allowed):
+        raise KeyError(f'{what} has unknown keys: {", ".join(sorted(unknown))}')
+
+
+@lru_cache(maxsize=None)
+def load_shared_tests(name: str) -> tuple[SharedTest, ...]:
+    data = json.loads(read_kitty_resource(name, __name__.rpartition('.')[0]))
+    check_keys(name, data, ('description', 'tests'))
+    tests: list[SharedTest] = []
+    for i, test in enumerate(data['tests']):
+        what = f'{name} test {test.get("name", i) if isinstance(test, dict) else i}'
+        check_keys(what, test, SharedTest.__annotations__)
+        check_keys(f'{what} screen', test.get('screen', {}), SharedTestScreen.__annotations__)
+        for j, step in enumerate(test['steps']):
+            check_keys(f'{what} step {j}', step, SharedTestStep.__annotations__)
+            check_keys(f'{what} step {j} screen', step.get('screen', {}), SharedTestScreen.__annotations__)
+        tests.append(cast(SharedTest, test))
+    return tuple(tests)
+
+
+# The value of the position field of a smooth scroll command when no position
+# is specified, SMOOTH_SCROLL_NO_POSITION in kitty/screen.h
+SMOOTH_SCROLL_NO_POSITION = -(2**31)
+
+
+def command_fields(event: str, fields: dict[str, object]) -> dict[str, object]:
+    # command structs as their specified fields with flags as strings. A field
+    # is specified when non-zero, except for the position of smooth scroll
+    # commands, for which zero is a valid position
+    ans: dict[str, object] = {}
+    for k, v in fields.items():
+        k = k or 'payload'
+        if isinstance(v, bytes):
+            v = v.decode()
+        if event == 'smooth_scroll_command' and k == 'position':
+            if v != SMOOTH_SCROLL_NO_POSITION:
+                ans[k] = v
+        elif v not in (0, '', '\0'):
+            ans[k] = v
+    return ans
+
+
+class EventDump(list[str | list[object]]):
+    # The dispatches of the parser as in kitty_tests/parser_tests.json: drawn
+    # text as strings, merged, everything else as lists
+    def __call__(self, window_id: int, *a: object) -> None:
+        if not a or a[0] == 'bytes':
+            return
+        event = str(a[0])
+        args = [command_fields(event, x) if isinstance(x, dict) else cnv(x) for x in a[1:]]
+        if event == 'draw':
+            text = str(args[0])
+            if self and isinstance(self[-1], str):
+                self[-1] += text
+            else:
+                self.append(text)
+        else:
+            self.append([event, *args])
+
+
+def as_json(x: object) -> object:
+    # tuples as lists and sets as sorted lists, for comparison with values from JSON
+    if isinstance(x, (list, tuple)):
+        return list(map(as_json, x))
+    if isinstance(x, (set, frozenset)):
+        return sorted(map(as_json, x), key=repr)
+    return x
+
+
+CURSOR_SHAPE_NAMES: dict[int, str | None] = {
+    NO_CURSOR_SHAPE: None,
+    CURSOR_BLOCK: 'block',
+    CURSOR_BEAM: 'beam',
+    CURSOR_UNDERLINE: 'underline',
+    CURSOR_HOLLOW: 'hollow',
+}
+
+
+def as_test_value(attr: str, val: object) -> object:
+    # values as in kitty_tests/parser_tests.json: palette colors as their
+    # index, RGB as #rrggbb and the default as None, cursor shapes by name
+    if attr in ('fg', 'bg', 'decoration_fg') and isinstance(val, int):
+        match val & 0xFF:
+            case 0:
+                return None
+            case 1:
+                return val >> 8
+            case 2:
+                return f'#{val >> 8:06x}'
+    if attr == 'shape' and isinstance(val, int):
+        return CURSOR_SHAPE_NAMES[val]
+    return val
+
+
+def cell_range(pos: list[object]) -> tuple[int, int, int, int]:
+    # [x, y] or [x1, y1, x2, y2] of the cells checks
+    if len(pos) not in (2, 4) or not all(isinstance(p, int) for p in pos):
+        raise ValueError(f'Invalid cell position: {pos!r}')
+    x1, y1, x2, y2 = cast(list[int], pos * 2 if len(pos) == 2 else pos)
+    return x1, y1, x2, y2
+
+
+def cells_in(pos: list[object]) -> Iterator[tuple[int, int]]:
+    x1, y1, x2, y2 = cell_range(pos)
+    for y in range(y1, y2 + 1):
+        for x in range(x1, x2 + 1):
+            yield x, y
+
+
 class BaseTest(TestCase):
     ae = TestCase.assertEqual
     maxDiff = 2048
@@ -346,6 +535,110 @@ class BaseTest(TestCase):
             self._screens_to_verify_styles = []
         self._screens_to_verify_styles.append(s)
         return s
+
+    def run_shared_tests(self, name: str) -> None:
+        # Run the tests in kitty_tests/name, the test data shared with the Go
+        # VT implementation, see the description in kitty_tests/parser_tests.json
+        for test in load_shared_tests(name):
+            with self.subTest(test['name']):
+                self.run_shared_test(test)
+
+    def run_shared_test(self, test: SharedTest) -> None:
+        s: Screen | None = None
+        for i, step in enumerate(test['steps']):
+            msg = f'{test["name"]} step {i}'
+            if s is None or 'screen' in step:
+                sc: SharedTestScreen = {**test.get('screen', {}), **step.get('screen', {})}
+                s = self.create_screen(
+                    cols=sc.get('cols', 5),
+                    lines=sc.get('lines', 5),
+                    scrollback=sc.get('scrollback', 5),
+                    cell_width=sc.get('cell_width', 10),
+                    cell_height=sc.get('cell_height', 20),
+                    options=sc.get('options'),
+                )
+            c: Callbacks = s.callbacks
+            result: object = None
+            for name, *args in step.get('ops', ()):
+                if not isinstance(name, str):
+                    raise TypeError(f'{msg}: invalid op name: {name!r}')
+                if name == 'set':
+                    path, val = args
+                    if not isinstance(path, str):
+                        raise TypeError(f'{msg}: invalid attribute path: {path!r}')
+                    obj_name, _, attr = path.rpartition('.')
+                    setattr(getattr(s, obj_name) if obj_name else s, attr, val)
+                    continue
+                if name in ('set_mode', 'reset_mode'):
+                    # modes by name, as their values are internal to kitty
+                    args = [getattr(fast_data_types, x) if isinstance(x, str) else x for x in args]
+                func: object = s
+                for x in name.split('.'):
+                    func = getattr(func, x)
+                result = cast(Callable[..., object], func)(*args)
+            if 'result' in step:
+                self.ae(step['result'], as_json(result), msg)
+            if 'input' in step:
+                events = EventDump()
+                parse_bytes(s, unescape_bytes(step['input']), events)
+                if 'events' in step:
+                    self.ae(step['events'], events, msg)
+            for y, text in step.get('lines', {}).items():
+                self.ae(text, str(s.line(int(y))), msg)
+            for y, text in step.get('ansi', {}).items():
+                self.ae(text, s.line(int(y)).as_ansi(), msg)
+            for y, cont in step.get('continued', {}).items():
+                self.ae(cont, s.linebuf.is_continued(int(y)), msg)
+            for y, widths in step.get('widths', {}).items():
+                line = s.line(int(y))
+                self.ae(widths, [line.width(x) for x in range(s.columns)], msg)
+            for y, ids in step.get('hyperlink_ids', {}).items():
+                self.ae(ids, list(s.line(int(y)).hyperlink_ids()), msg)
+            for path, val in step.get('state', {}).items():
+                obj: object = s
+                for attr in path.split('.'):
+                    obj = getattr(obj, attr)
+                self.ae(val, obj, f'{msg} {path}')
+            if 'linebuf' in step:
+                self.ae(step['linebuf'], str(s.linebuf), msg)
+            if 'history' in step:
+                self.ae(step['history'], str(s.historybuf), msg)
+            for attr, val in step.get('cursor', {}).items():
+                self.ae(val, as_test_value(attr, getattr(s.cursor, attr)), msg)
+            for *pos, attrs in step.get('cells', ()):
+                if not isinstance(attrs, dict):
+                    raise TypeError(f'{msg}: invalid cell attributes: {attrs!r}')
+                for x, y in cells_in(pos):
+                    cell = s.line(y).cursor_from(x)
+                    for attr, val in attrs.items():
+                        self.ae(val, as_test_value(attr, getattr(cell, attr)), f'{msg} cell: {x}, {y} {attr}')
+            for *pos, attrs in step.get('cpu_cells', ()):
+                if not isinstance(attrs, dict):
+                    raise TypeError(f'{msg}: invalid cell attributes: {attrs!r}')
+                for x, y in cells_in(pos):
+                    cpu_cell = s.cpu_cells(y, x)
+                    for key, val in attrs.items():
+                        actual = cpu_cell[key]
+                        if isinstance(val, dict) and isinstance(actual, dict):
+                            # mcd is compared for the given keys only
+                            actual = {k: actual[k] for k in val}
+                        self.ae(val, actual, f'{msg} cpu_cell: {x}, {y} {key}')
+            for text, width in step.get('wcswidth', {}).items():
+                self.ae(width, fast_data_types.wcswidth(text), msg)
+            if 'written' in step:
+                self.ae(unescape_bytes(step['written']), c.wtcbuf, msg)
+            if 'written_params' in step:
+                prefix, params, suffix = step['written_params']
+                if not isinstance(params, list):
+                    raise TypeError(f'{msg}: invalid written_params: {params!r}')
+                pb, sb, w = unescape_bytes(prefix), unescape_bytes(suffix), c.wtcbuf
+                self.assertTrue(w.startswith(pb) and w.endswith(sb) and len(w) >= len(pb) + len(sb), f'{msg} written: {w!r}')
+                middle = w[len(pb) : len(w) - len(sb)]
+                self.ae(sorted(str(x).encode() for x in params), sorted(middle.split(b';')) if middle else [], msg)
+            for attr, val in step.get('callbacks', {}).items():
+                self.ae(val, as_json(getattr(c, attr)), msg)
+            if step.get('clear_callbacks'):
+                c.clear()
 
     def create_pty(
         self,
