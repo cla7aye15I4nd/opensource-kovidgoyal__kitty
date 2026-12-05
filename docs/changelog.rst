@@ -375,6 +375,19 @@ Detailed list of changes
   links and move the cursor at the shell prompt without the delay of
   :opt:`click_interval`, see :ref:`mouse_map <conf-kitty-mouse.mousemap>` (:pull:`11007`)
 
+- ssh kitten: Split the destination into user and host at the last ``@``, like
+  ssh does, so that :file:`ssh.conf` settings apply to destinations whose user
+  name contains an ``@``, such as ``me@example.com@myhost`` (:pull:`11018`)
+
+- Linux: Fix emoji from COLRv0 fonts whose base glyphs are empty, such as
+  Twemoji Mozilla, being drawn too low and cut off, and the tops and bottoms
+  of emoji that extend beyond the font's ascent, such as those of Segoe UI
+  Emoji, being cut off (:iss:`11021`)
+
+- URL detection: Fix short URLs followed by a space or other character that is
+  not part of them, not being detected under the mouse at some characters of
+  their prefix, such as the ``p`` of ``http://ab.de``
+
 0.51.1 [2026-11-23]
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
