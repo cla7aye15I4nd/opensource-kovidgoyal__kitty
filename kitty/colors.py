@@ -363,7 +363,7 @@ def patch_colors(
     opts = get_options()
     if windows is None:
         windows = tuple(boss.all_windows)
-    bg_colors_before = {w.id: w.screen.color_profile.default_bg for w in windows}
+    bg_before = {w.id: w.background_state() for w in windows if w}
     profiles = tuple(w.screen.color_profile for w in windows if w)
     patch_color_profiles(spec, transparent_background_colors, profiles, COLOR_LAYER_GLOBAL if configured else COLOR_LAYER_OVERRIDE, replace_window_colors)
     if configured:
@@ -396,6 +396,6 @@ def patch_colors(
         )
     for w in windows:
         if w:
-            if notify_bg and w.screen.color_profile.default_bg != bg_colors_before.get(w.id):
-                boss.default_bg_changed_for(w.id)
+            if notify_bg:
+                w.on_background_maybe_changed(bg_before[w.id])
             w.refresh()
