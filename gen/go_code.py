@@ -262,6 +262,13 @@ def go_options_for_kitten(kitten: str) -> tuple[Sequence[GoOption], Optional[Com
     return (), None
 
 
+def make_vt_commands() -> None:
+    from .apc_parsers import go_source, parsers
+
+    with replace_if_needed('tools/vt/commands_generated.go') as buf:
+        buf.write(go_source(parsers(go_only=True)))
+
+
 def generate_kittens_completion() -> None:
     from kittens.runner import all_kitten_names, get_kitten_wrapper_of
 
@@ -1036,6 +1043,7 @@ def main(args: list[str] = sys.argv) -> None:
     stringify()
     make_bitfields()
     make_simdstring()
+    make_vt_commands()
     print(json.dumps(changed, indent=2))
 
 
