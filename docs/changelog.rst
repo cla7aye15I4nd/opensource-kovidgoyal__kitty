@@ -245,6 +245,9 @@ Detailed list of changes
   driver fails to map a GPU buffer, for example when it is out of memory
   (:iss:`10976`)
 
+- OpenGL: Fix the GPU memory of a closed OS window not being freed until kitty
+  exits
+
 - Fix various text rendering issues: pointed Hebrew and Arabic lam-alef
   ligatures being grouped with the wrong cells (:iss:`10891`), combining chars
   at the start of a soft wrapped line not being drawn (:iss:`10929`), the
@@ -419,7 +422,15 @@ Detailed list of changes
   preference is now always that of the configured background color, ignoring
   any background set by the program or by :ref:`at-set-colors` without
   :option:`--configured <kitten @ set-colors --configured>`, and programs are
-  notified only when it changes (:pull:`11040`)
+  notified only when it changes (:pull:`11040`). When the system theme changes,
+  kitty applies both the automatic theme and the SSH session colors before
+  reporting the new preference.
+
+- Linux: Add translations of the names and descriptions in the desktop files
+  for many languages
+
+- Fix text following a hyperlink at the end of a line being shown as part of
+  that link, or of a different link, when viewing the scrollback in a pager
 
 0.51.1 [2026-11-23]
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
