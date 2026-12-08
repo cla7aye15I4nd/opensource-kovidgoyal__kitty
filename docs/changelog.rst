@@ -472,6 +472,11 @@ Detailed list of changes
   documented only seven transparent background colors are supported and the
   eighth could be set but was never used
 
+- OSC 21: Preserve palette colors when a value contains only an opacity
+
+- Cursor trail: Animate the trail when the cursor moves to a different window
+  after kitty has been idle, instead of jumping straight to the new cursor
+
 0.51.1 [2026-11-23]
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
