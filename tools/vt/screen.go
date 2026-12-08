@@ -75,7 +75,7 @@ type Screen struct {
 	selections           selections_state
 	// The ranges of the cells of the URL or hyperlink under the mouse
 	url_ranges selections_state
-	// The colors changed by the program, see ColorProfile
+	// The configured colors and the colors changed by the program, see ColorProfile
 	ColorProfile ColorProfile
 	// The characters, other than letters and digits, that are part of words when selecting by word
 	SelectByWordCharacters, SelectByWordCharactersForward string
@@ -87,6 +87,10 @@ type Screen struct {
 	IsDirty bool
 	// Text cache indices of tab cells by the number of cells they cover
 	tab_cache [16]uint32
+	// The text of a cell, to avoid allocating it when drawing combining chars
+	text_scratch []rune
+	// The char repeated by RepeatCharacter, so that it does not allocate
+	repeat_buf *[64]rune
 }
 
 func NewScreen(columns, lines, scrollback uint) (*Screen, error) {
@@ -99,7 +103,7 @@ func NewScreen(columns, lines, scrollback uint) (*Screen, error) {
 	if err != nil {
 		return nil, err
 	}
-	ans := &Screen{columns: columns, lines: lines, text_cache: tc, historybuf: hb, Hyperlinks: NewHyperlinkPool()}
+	ans := &Screen{columns: columns, lines: lines, text_cache: tc, historybuf: hb, Hyperlinks: NewHyperlinkPool(), ColorProfile: NewColorProfile()}
 	ans.Hyperlinks.Collect = ans.garbage_collect_hyperlink_pool
 	hb.Hyperlinks = ans.Hyperlinks
 	ans.main_linebuf = NewLineBuf(columns, lines, tc)

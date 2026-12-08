@@ -433,6 +433,45 @@ Detailed list of changes
   that link, or of a different link, when viewing the scrollback in a pager or
   getting it, or the output of a command, as ANSI text
 
+- Fix text drawn while a hyperlink is open, or shown while rendering is paused,
+  sometimes linking to a different URL, or to none, after unused hyperlinks are
+  freed
+
+- Bash integration: Fix :ref:`clone-in-kitty <clone_shell>` on bash >= 5.2
+  dropping all environment variables that sort after an exported variable
+  without a value, such as ``OLDPWD`` before the first ``cd``, so that
+  ``PATH`` and ``VIRTUAL_ENV`` were not cloned
+
+- Preserve scrollback hyperlinks in ANSI exports when their opening sequence
+  has been cut from the pager history being exported
+
+- The escape codes to set the foreground, background, cursor and selection
+  colors (OSC 10, 11, 12, 17 and 19) now ignore a value that is not a color,
+  instead of resetting the color, as is done for the other color escape codes
+
+- The escape codes to reset colors (OSC 110, 111, 112, 117 and 119) no longer
+  reply to a ``?`` value with the color, they reset the color
+
+- Graphics protocol: Fix images with :ref:`indexed color data
+  <indexed_color_data>` not using the new foreground, background, cursor or
+  selection colors after they were reset by an escape code
+
+- OSC 21: Report the opacity of transparent background colors as it was set,
+  instead of after rounding it down to 8 bits, so that ``0.5`` is no longer
+  reported as ``0.4980``. An opacity of ``nan`` now means the opacity of the
+  background, as does any other value that is not a number
+
+- The color escape codes now accept only decimal numbers for color indices and
+  opacities, as specified, instead of the numbers accepted by Python, with
+  underscores, signs for indices, non-ASCII digits, ``inf`` and so on
+
+- OSC 21: Notify watchers, the tab bar and the window decorations about
+  changes to the background color, as is done for OSC 11
+
+- OSC 21: ``transparent_background_color8`` is now an unknown field, as
+  documented only seven transparent background colors are supported and the
+  eighth could be set but was never used
+
 0.51.1 [2026-11-23]
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
