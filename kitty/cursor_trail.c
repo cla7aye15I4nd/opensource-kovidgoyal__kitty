@@ -53,7 +53,6 @@ update_cursor_trail_target(CursorTrail *ct, Window *w, ndc_coords g) {
         if (EDGE(x, 0) != left || EDGE(x, 1) != right || EDGE(y, 0) != top || EDGE(y, 1) != bottom) {
             ct->target_updated = true;
             ct->window_changed = ct->window_id && ct->window_id != w->id;
-            ct->window_id = w->id;
             if (ct->prev_edge_valid) {
                 ct->prev_cursor_edge_x[0] = EDGE(x, 0);
                 ct->prev_cursor_edge_x[1] = EDGE(x, 1);
@@ -61,6 +60,7 @@ update_cursor_trail_target(CursorTrail *ct, Window *w, ndc_coords g) {
                 ct->prev_cursor_edge_y[1] = EDGE(y, 1);
             }
         }
+        ct->window_id = w->id;
         ct->prev_edge_valid = true;
         EDGE(x, 0) = left;
         EDGE(x, 1) = right;
@@ -210,6 +210,7 @@ update_cursor_trail(CursorTrail *ct, Window *w, monotonic_t now, OSWindow *os_wi
         .dy = gl_size(w->render_data.screen->cell_size.height, os_window->viewport_height),
     };
     bool had_prev_edge = ct->prev_edge_valid;
+    const id_type prev_window_id = ct->window_id;
     if (!WD.screen->paused_rendering.expires_at && OPT(cursor_trail) <= now - WD.screen->cursor->position_changed_by_client_at) {
         update_cursor_trail_target(ct, w, g);
     }
@@ -229,8 +230,11 @@ update_cursor_trail(CursorTrail *ct, Window *w, monotonic_t now, OSWindow *os_wi
     // Remember which command the cursor last moved after, so the first move
     // after the next one finishes can be recognized as the jump to the prompt.
     // If the cursor does not move when a command finishes, the first move at
-    // the prompt is mistaken for that jump, which is rare and harmless.
-    if (target_updated) ct->command_finished_at = WD.screen->command_state.finished_at;
+    // the prompt is mistaken for that jump, which is rare and harmless. Also
+    // remember it when the trail moves to a different window without the
+    // cursor moving, such as when switching between tabs whose cursors are at
+    // the same position, so the next move is checked against that window.
+    if (target_updated || ct->window_id != prev_window_id) ct->command_finished_at = WD.screen->command_state.finished_at;
     // update_cursor_trail_corners() clears target_updated for moves that do not
     // start a trail, such as small ones or ones in the output of commands
     if (ct->target_updated && had_prev_edge) {
