@@ -484,6 +484,15 @@ Detailed list of changes
 - Cursor trail: Respect :opt:`cursor_trail_start_threshold` after switching
   between tabs whose cursors are at the same position
 
+- Graphics protocol: Only delete temporary image files that are inside a
+  temporary directory, not in directories whose names merely start with the
+  name of one, such as :file:`/tmpdata`
+
+- Graphics protocol: Fix a program being able to hang kitty by transmitting an
+  image in shared memory whose name is that of a FIFO in the shared memory
+  directory, and on DragonFly BSD to read and remove files outside of it with
+  a name containing :file:`..`
+
 0.51.1 [2026-11-23]
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
