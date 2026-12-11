@@ -2110,6 +2110,10 @@ class Boss:
         ):
             self.select_window_in_tab_using_overlay(tab, choose_msg, only_window_ids)
             return
+        if len(candidates) < 2:
+            self.visual_window_select_action_trigger(candidates[0][1].id if candidates else 0)
+            self.ring_bell_if_allowed(tab.os_window_id)
+            return
         km = KeyboardMode('__visual_select__')
         km.on_action = 'end'
         km.keymap[SingleKey(key=GLFW_FKEY_ESCAPE)].append(KeyDefinition(definition='visual_window_select_action_trigger 0'))
@@ -2123,13 +2127,9 @@ class Boss:
                 km.keymap[SingleKey(mods=mods, key=ord(ch.lower()))].append(ac)
                 if ch in string.digits:
                     km.keymap[SingleKey(mods=mods, key=fmap[f'KP_{ch}'])].append(ac)
-        if len(self.current_visual_select.window_ids) > 1:
-            self.mappings._push_keyboard_mode(km)
-            redirect_mouse_handling(True)
-            self.mouse_handler = self.visual_window_select_mouse_handler
-        else:
-            self.visual_window_select_action_trigger(self.current_visual_select.window_ids[0] if self.current_visual_select.window_ids else 0)
-            self.ring_bell_if_allowed(tab.os_window_id)
+        self.mappings._push_keyboard_mode(km)
+        redirect_mouse_handling(True)
+        self.mouse_handler = self.visual_window_select_mouse_handler
 
     def ring_bell_if_allowed(self, os_window_id: int = 0) -> bool:
         if get_options().enable_audio_bell:
@@ -2766,6 +2766,10 @@ class Boss:
         x = get_options().confirm_os_window_close[0]
         num = num_active_windows if x < 0 else len(windows)
         needs_confirmation = x != 0 and num >= abs(x)
+        if needs_confirmation and current_application_quit_cause() == QUIT_CAUSE_LOGOUT and not get_options().confirm_quit_on_logout:
+            # This also overrides a confirmation that is already being shown, so that it does not hold up the logout
+            needs_confirmation = False
+            self.quit_confirmation_window_id = 0
         if not needs_confirmation:
             if not self._call_on_quit_watchers({'confirmed': True}):
                 set_application_quit_request(NO_CLOSE_REQUESTED)
@@ -2802,6 +2806,9 @@ class Boss:
         set_application_quit_request(CLOSE_BEING_CONFIRMED, cause)
 
     def handle_quit_confirmation(self, confirmed: bool) -> None:
+        if self.is_quitting:
+            # The quit happened without waiting for this confirmation, for example, because of a logout
+            return
         self.quit_confirmation_window_id = 0
         if confirmed:
             if not self._call_on_quit_watchers({'confirmed': True}):

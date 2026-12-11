@@ -245,6 +245,19 @@ Detailed list of changes
 - Fix selections jumping to other text when only part of the screen scrolls
   (:iss:`10930`)
 
+- Fix visual window selection failing when the only eligible window has no
+  character in :opt:`visual_window_select_characters`
+
+- Fix clipboard writes being lost when permission is granted before all the
+  data has been received
+
+- Close the clipboard write permission dialog when its write request is
+  abandoned, for example, because the program started a new write request or
+  sent invalid data
+
+- Remove control codes from the program name shown in the OSC 5522 clipboard
+  permission dialog, to prevent programs from spoofing the dialog
+
 - OpenGL: Report the error and exit cleanly instead of crashing when the
   driver fails to map a GPU buffer, for example when it is out of memory
   (:iss:`10976`)
@@ -496,6 +509,10 @@ Detailed list of changes
   image in shared memory whose name is that of a FIFO in the shared memory
   directory, and on DragonFly BSD to read and remove files outside of it with
   a name containing :file:`..`
+
+- macOS: A new option :opt:`confirm_quit_on_logout` to have kitty quit without
+  asking for confirmation when logging out, restarting or shutting down
+  (:iss:`11076`)
 
 0.51.1 [2026-11-23]
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -968,6 +985,11 @@ Detailed list of changes
   "maximum nested function level reached" error at every prompt after
   interrupting a command run at shell startup, for example via a session file
   (:iss:`10748`, :iss:`10768`)
+
+- :doc:`diff kitten </kittens/diff>`: Fix mouse selections within a single
+  cell or passing the middle of only a single cell selecting nothing and
+  selections started beyond the end of a line not including its last character
+  (:pull:`11078`)
 
 
 0.49.2 [2026-10-01]
