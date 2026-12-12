@@ -3,14 +3,7 @@
 package pager
 
 // TODO:
-// Scroll to line when starting
-// Searching
-// Visual mode elect with copy/paste and copy-on-select
-// Mouse based drag to select, drag scroll, double click to select
-// Hyperlinks: Clicking should delegate to terminal and also allow user to specify action
-// Keyboard hints mode for clicking hyperlinks
 // Display images when used as scrollback pager
-// syntax highlighting using chroma
 
 import (
 	"fmt"
@@ -20,6 +13,7 @@ import (
 	"github.com/kovidgoyal/kitty/tools/config"
 	"github.com/kovidgoyal/kitty/tools/tty"
 	"github.com/kovidgoyal/kitty/tools/tui/loop"
+	"github.com/kovidgoyal/kitty/tools/utils"
 )
 
 var _ = fmt.Print
@@ -34,6 +28,7 @@ func load_config(opts *Options) (*Config, error) {
 		return nil, err
 	}
 	ans.KeyboardShortcuts = config.ResolveShortcuts(ans.KeyboardShortcuts)
+	ans.MouseShortcuts = config.ResolveMouseShortcuts(ans.MouseShortcuts)
 	return ans, nil
 }
 
@@ -66,15 +61,41 @@ func main(_ *cli.Command, opts *Options, args []string) (rc int, err error) {
 	}
 	src := NewSource()
 	app := new_app(lp, conf, src, name, opts.Follow)
-	lp.MouseTrackingMode(loop.BUTTONS_AND_DRAG_MOUSE_TRACKING).DetailedMouseEvents()
+	app.open_link_with = opts.OpenLinkWith
+	app.set_start(opts.Line, opts.CursorLine, opts.CursorColumn)
+	in_opts := input_options{follow: opts.Follow, wrap_markers: opts.WrapMarkers}
+	// only regular files that are read once are highlighted, see read_input()
+	highlight := opts.Syntax == "auto" && len(args) == 1 && !opts.Follow && opts.Role != "scrollback"
+	// The serials of the events are needed to ask the terminal to open hyperlinks
+	lp.MouseTrackingMode(loop.BUTTONS_AND_DRAG_MOUSE_TRACKING).DetailedMouseEvents().ReportKeySerials()
 	lp.OnInitialize = func() (string, error) {
 		lp.SetCursorVisible(false)
 		lp.AllowLineWrapping(false)
 		lp.SetWindowTitle(name)
 		lp.QuerySmoothScrolling()
 		lp.QueryHorizontalSmoothScrolling()
-		app.start_reading(input_file, opts.Follow)
+		// also queries the capabilities, the colors of the terminal, to
+		// highlight with, so the input is read once they are known
+		if err := app.query_open_url_support(); err != nil {
+			return "", err
+		}
+		if !highlight {
+			app.start_reading(input_file, in_opts)
+		}
 		return "", app.on_resize(loop.ScreenSize{}, loop.ScreenSize{})
+	}
+	lp.OnCapabilitiesReceived = func(tc loop.TerminalCapabilities) error {
+		if err := app.on_capabilities(); err != nil {
+			return err
+		}
+		if highlight {
+			highlight = false
+			light := tc.ColorPreference == loop.LIGHT_COLOR_PREFERENCE
+			srd := style_resolver{style: utils.IfElse(light, conf.Pygments_style, conf.Dark_pygments_style), light: light}
+			in_opts.highlight = func(f *os.File) (string, error) { return highlighted_text(f, args[0], srd) }
+			app.start_reading(input_file, in_opts)
+		}
+		return nil
 	}
 	lp.OnFinalize = func() string {
 		if app.smooth.defined {
@@ -86,9 +107,12 @@ func main(_ *cli.Command, opts *Options, args []string) (rc int, err error) {
 	lp.OnResize = app.on_resize
 	lp.OnWakeup = app.on_wakeup
 	lp.OnKeyEvent = app.on_key_event
+	lp.OnText = app.on_text
 	lp.OnMouseEvent = app.on_mouse_event
 	lp.OnEscapeCode = app.on_escape_code
-	if err = lp.Run(); err != nil {
+	err = lp.Run()
+	app.clear_search()
+	if err != nil {
 		return 1, err
 	}
 	if ds := lp.DeathSignalName(); ds != "" {

@@ -3,6 +3,7 @@
 package pager
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -53,16 +54,31 @@ func was_truncated(f *os.File) (bool, error) {
 	return st.Size() < pos, nil
 }
 
+// How the input is read
+type input_options struct {
+	// Read a regular file forever, see read_input()
+	follow bool
+	// The text has the markers of launch --stdin-add-line-wrap-markers: every
+	// row ends with a \r, followed by a \n only if the row is not continued by
+	// the next one. Removing all \r leaves the rows that are continued joined.
+	wrap_markers bool
+	// The text of the input with its syntax highlighted, read from f, which
+	// is used instead of the input if there is no error, nil for none, see
+	// highlighted_text(). Only regular files are highlighted.
+	highlight func(f *os.File) (string, error)
+}
+
 // Read the data of f into the source, calling grew after the source changed.
 // Stops at the end of f, unless follow is set and f is a regular file, which is
 // then read forever, starting again from its beginning if it is truncated.
 // Closes f.
-func read_input(f *os.File, src *Source, follow bool, grew func()) (err error) {
+func read_input(f *os.File, src *Source, opts input_options, grew func()) (err error) {
 	defer func() {
 		if cerr := f.Close(); cerr != nil && err == nil {
 			err = cerr
 		}
 	}()
+	follow := opts.follow
 	if follow {
 		st, err := f.Stat()
 		if err != nil {
@@ -71,11 +87,34 @@ func read_input(f *os.File, src *Source, follow bool, grew func()) (err error) {
 		// a pipe or other stream has no more data after its end
 		follow = st.Mode().IsRegular()
 	}
+	if opts.highlight != nil {
+		st, err := f.Stat()
+		if err != nil {
+			return err
+		}
+		// a pipe or other stream cannot be read again, if it is not highlighted
+		if st.Mode().IsRegular() {
+			// an error means the file is not highlighted, as it is not
+			// source code, too large, or has escape codes, so it is shown as is
+			if text, herr := opts.highlight(f); herr == nil {
+				src.Feed([]byte(text))
+				grew()
+				return nil
+			}
+			if _, err = f.Seek(0, io.SeekStart); err != nil {
+				return err
+			}
+		}
+	}
 	buf := make([]byte, read_size)
 	for {
 		n, rerr := f.Read(buf)
-		if n > 0 {
-			src.Feed(buf[:n])
+		data := buf[:n]
+		if opts.wrap_markers {
+			data = bytes.ReplaceAll(data, []byte{'\r'}, nil)
+		}
+		if len(data) > 0 {
+			src.Feed(data)
 			grew()
 		}
 		switch {
