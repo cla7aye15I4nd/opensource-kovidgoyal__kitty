@@ -281,6 +281,14 @@ Detailed list of changes
 - Linux: Fix emoji from some COLRv0 fonts, such as Twemoji Mozilla and Segoe
   UI Emoji, being drawn too low or cut off (:iss:`11021`)
 
+- Fix :opt:`confirm_os_window_close` with a negative threshold and
+  ``count-background`` counting each background process instead of each window
+  (:pull:`11097`)
+
+- Fix three clicks being mistaken for a triple click when the middle click
+  is too far away or the gap between successive clicks exceeds :opt:`click_interval`
+  (:pull:`11100`)
+
 - Fix selections jumping to other text when only part of the screen scrolls
   (:iss:`10930`)
 
