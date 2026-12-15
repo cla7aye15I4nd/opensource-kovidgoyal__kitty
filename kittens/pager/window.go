@@ -73,6 +73,42 @@ type window_handler struct {
 	// Called when a line ends, when lines are not wrapped, with the number of
 	// lines before it in the window and the number of columns it takes up
 	on_line_end func(idx, width int)
+	// The images placed in the window, at the cursor, see images.go, sorted
+	// by row, and the most rows that one of them can take up, see max_image_rows()
+	placements     []placement
+	max_image_rows int
+	// The row after the last one that the images placed can take up, see max_image_rows()
+	images_end int
+	// The number of graphics commands parsed, from the start of the input,
+	// to look up the image a command placed, which the source knows, as it
+	// depends on the commands before it, see scan_handler
+	graphics   int
+	src        *Source
+	generation uint64
+}
+
+// Place the image the command placed, if any, at the cursor, which is at the end of the text
+func (h *window_handler) HandleGraphicsCommand(cmd *vt.GraphicsCommand, payload []byte) {
+	h.graphics++
+	p, ok := h.src.PlacedImage(h.generation, h.graphics)
+	if !ok {
+		return
+	}
+	row, col := h.cursor_row(), int(h.screen.Cursor.X)
+	switch {
+	case h.band != nil:
+		col = h.band.cursor_x()
+	case col >= int(h.screen.Columns()):
+		// the cursor waits to wrap, the image is placed where the text after it starts
+		row, col = row+1, 0
+	}
+	h.add_placement(placement{n: h.graphics, row: row, col: col, image: p.Image, g: p.Cmd})
+}
+
+func (h *window_handler) add_placement(p placement) {
+	h.placements = append(h.placements, p)
+	h.max_image_rows = max(h.max_image_rows, max_image_rows(&p.g))
+	h.images_end = max(h.images_end, p.row+max_image_rows(&p.g))
 }
 
 func (h *window_handler) draw(text []rune) {
@@ -176,6 +212,9 @@ type line_info struct {
 	// back or to another row, and no multiline chars are drawn, -1 if none
 	// does, see band.rewound
 	rewound_by int64
+	// The images placed in the line, with their rows counted from its
+	// first row, which are placed when parts of it are skipped
+	placements []placement
 }
 
 func (self *layout_cache) add(cp checkpoint) {
@@ -239,6 +278,8 @@ type window struct {
 	line_cps   []checkpoint
 	// Whether the current line is long, see try_column_checkpoint()
 	long_line bool
+	// The index in the placements of the first one in the current line
+	line_placements int
 }
 
 // Lay out the input from the checkpoint, keeping the last history rows that
@@ -254,7 +295,7 @@ func new_window(src *Source, generation uint64, start checkpoint, l layout, hist
 	// start of the line, as in the output of programs to a terminal
 	s.SetMode(vt.LNM, false)
 	s.Cursor.Style = start.style
-	h := &window_handler{screen: s, line_starts: []int{0}, row_offset: start.row}
+	h := &window_handler{screen: s, line_starts: []int{0}, row_offset: start.row, graphics: start.graphics, src: src, generation: generation}
 	if start.hyperlink_url != "" {
 		h.SetActiveHyperlink([]byte(start.hyperlink_id), []byte(start.hyperlink_url))
 	}
@@ -266,6 +307,11 @@ func new_window(src *Source, generation uint64, start checkpoint, l layout, hist
 		if h.band, err = new_band(s, l.origin); err != nil {
 			return nil, err
 		}
+	}
+	if !start.clear_of_images {
+		// images placed before the start, which the window does not know
+		// of, can take up the rows after it, see try_checkpoint()
+		h.images_end = h.cursor_row() + max_image_rows_reach
 	}
 	h.parser = vt.NewParser(h)
 	ans := &window{src: src, generation: generation, layout: l, start: start, h: h, offset: start.offset, history: history, cache: cache, tried_at: -1, rewound_by: -1}
@@ -334,7 +380,7 @@ func (self *window) try_column_checkpoint() {
 	if self.h.cursor_row() != self.line_start(line) || x == 0 || x < b.width || b.multiline_rows() > 0 {
 		return
 	}
-	self.line_cps = append(self.line_cps, checkpoint{offset: self.offset, line: line, x: uint(x), style: self.h.screen.Cursor.Style,
+	self.line_cps = append(self.line_cps, checkpoint{offset: self.offset, line: line, x: uint(x), style: self.h.screen.Cursor.Style, graphics: self.h.graphics,
 		hyperlink_id: self.h.hyperlink_id, hyperlink_url: self.h.hyperlink_url})
 }
 
@@ -347,8 +393,14 @@ func (self *window) line_ended(idx, width int) {
 		self.rewound_by, b.rewound = self.data_end, false
 	}
 	if line := self.start.line + idx; self.long_line && !self.skipped && self.exact_for(line, 0) {
-		self.cache.lines[line] = &line_info{checkpoints: self.line_cps, width: width, rewound_by: self.rewound_by, multiline: b.drew_multiline}
+		placements := slices.Clone(self.h.placements[self.line_placements:])
+		for i := range placements {
+			placements[i].row -= self.line_start(line)
+		}
+		self.cache.lines[line] = &line_info{checkpoints: self.line_cps, width: width, rewound_by: self.rewound_by, multiline: b.drew_multiline,
+			placements: placements}
 	}
+	self.line_placements = len(self.h.placements)
 	b.drew_multiline = false
 	self.line_cps, self.skipped, self.rewound_by, self.long_line = nil, false, -1, false
 }
@@ -369,6 +421,7 @@ func (self *window) skip_outside_band() {
 		if _, next, ok := self.src.CheckpointForLine(self.generation, line+1); ok && next.line == line+1 && next.offset > self.offset {
 			self.skipped = true
 			b.width = info.width
+			self.place_skipped(info, line, next.graphics)
 			self.h.end_line()
 			self.restart_parser(next)
 			return
@@ -382,10 +435,22 @@ func (self *window) skip_outside_band() {
 			}
 			if int(cp.x) <= b.origin {
 				b.restart_at(int(cp.x))
+				self.place_skipped(info, line, cp.graphics)
 				self.restart_parser(cp)
 				self.skipped = true
 				return
 			}
+		}
+	}
+}
+
+// Place the images placed in the part of the line skipped, up to the
+// graphics command that is the last one skipped, as they can reach the band
+func (self *window) place_skipped(info *line_info, line, last int) {
+	for _, p := range info.placements {
+		if p.n > self.h.graphics && p.n <= last {
+			p.row += self.line_start(line)
+			self.h.add_placement(p)
 		}
 	}
 }
@@ -395,7 +460,7 @@ func (self *window) restart_parser(cp checkpoint) {
 	self.h.screen.Cursor.Style = cp.style
 	self.h.SetActiveHyperlink([]byte(cp.hyperlink_id), []byte(cp.hyperlink_url))
 	self.h.parser = vt.NewParser(self.h)
-	self.offset = cp.offset
+	self.offset, self.h.graphics = cp.offset, cp.graphics
 }
 
 // Parse data up to where it can be cut, near its end, so that parsing can
@@ -435,8 +500,8 @@ func (self *window) try_checkpoint() {
 			return
 		}
 	}
-	self.cache.add(checkpoint{offset: self.offset, line: line, row: row, x: s.Cursor.X, style: s.Cursor.Style,
-		hyperlink_id: self.h.hyperlink_id, hyperlink_url: self.h.hyperlink_url})
+	self.cache.add(checkpoint{offset: self.offset, line: line, row: row, x: s.Cursor.X, style: s.Cursor.Style, graphics: self.h.graphics,
+		clear_of_images: self.h.images_end <= self.h.cursor_row(), hyperlink_id: self.h.hyperlink_id, hyperlink_url: self.h.hyperlink_url})
 }
 
 // Whether the rows of the line from the row on are laid out as they would be

@@ -169,6 +169,16 @@ map(
     'goto_line --allow-fallback=shifted,ascii : goto_line',
     long_text='Type a line number, or a percentage of the text such as 50%, to go to it.',
 )
+map(
+    'Save to a file',
+    'save --allow-fallback=shifted,ascii s save',
+    long_text="""
+Type the path of a file that does not exist, to save the text read to it, with
+its formatting. When showing the scrollback of a kitty window, the data of the
+images in it is saved too, so that the file shows them when written to the
+terminal, with :code:`cat` for instance.
+""",
+)
 egr()  # }}}
 
 OPTIONS = partial(
@@ -176,7 +186,9 @@ OPTIONS = partial(
 --role
 default=pager
 choices=pager,scrollback
-The role the pager is used for. The default is a standard less like pager.
+The role the pager is used for. The default is a standard less like pager. With
+:code:`scrollback`, as the :opt:`scrollback_pager` of kitty, it also shows the
+images in the scrollback.
 
 
 --follow

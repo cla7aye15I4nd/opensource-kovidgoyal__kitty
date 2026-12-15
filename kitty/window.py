@@ -540,16 +540,25 @@ def pagerhist(screen: Screen, as_ansi: bool = False, add_wrap_markers: bool = Tr
 
 
 def as_text(
-    screen: Screen, as_ansi: bool = False, add_history: bool = False, add_wrap_markers: bool = False, alternate_screen: bool = False, add_cursor: bool = False
+    screen: Screen,
+    as_ansi: bool = False,
+    add_history: bool = False,
+    add_wrap_markers: bool = False,
+    alternate_screen: bool = False,
+    add_cursor: bool = False,
+    add_placements: bool = False,
 ) -> str:
+    # add_placements: the ANSI text of the main screen and its history places its images, for the scrollback pager, see
+    # Screen.copy_images_for_pager()
     lines: list[str] = []
     add_history = add_history and not (screen.is_using_alternate_linebuf() ^ alternate_screen)
+    add_placements = add_placements and as_ansi and add_history
     if alternate_screen:
         f = screen.as_text_alternate
     else:
         f = screen.as_text_non_visual if add_history else screen.as_text
     # The history is put before the screen, see below, which continues its last bidi paragraph
-    f(lines.append, as_ansi, add_wrap_markers, add_history, False)
+    f(lines.append, as_ansi, add_wrap_markers, add_history, False, add_placements)
     ctext = ''
     if add_cursor:
         ctext += '\x1b[?25' + ('h' if screen.cursor_visible else 'l')
@@ -566,7 +575,9 @@ def as_text(
     if add_history:
         pht = pagerhist(screen, as_ansi, add_wrap_markers)
         h: list[str] = [pht] if pht else []
-        screen.as_text_for_history_buf(h.append, as_ansi, add_wrap_markers, bool(pht), True)
+        if add_placements:
+            h.insert(0, screen.pager_virtual_placements())
+        screen.as_text_for_history_buf(h.append, as_ansi, add_wrap_markers, bool(pht), True, add_placements)
         if h:
             if as_ansi:
                 h[-1] += '\x1b[m'
@@ -619,9 +630,12 @@ def text_sanitizer(as_ansi: bool, add_wrap_markers: bool) -> Callable[[str], str
     return remove_wrap_markers
 
 
-def cmd_output(screen: Screen, which: CommandOutput = CommandOutput.last_run, as_ansi: bool = False, add_wrap_markers: bool = False) -> str:
+def cmd_output(
+    screen: Screen, which: CommandOutput = CommandOutput.last_run, as_ansi: bool = False, add_wrap_markers: bool = False, add_placements: bool = False
+) -> str:
+    # add_placements: the ANSI text places the images of the output, for the scrollback pager, see as_text()
     lines: list[str] = []
-    search_in_pager_hist = screen.cmd_output(which, lines.append, as_ansi, add_wrap_markers)
+    search_in_pager_hist = screen.cmd_output(which, lines.append, as_ansi, add_wrap_markers, False, False, add_placements)
     if search_in_pager_hist:
         pht = pagerhist(screen, as_ansi, add_wrap_markers, True)
         if pht:
@@ -630,6 +644,8 @@ def cmd_output(screen: Screen, which: CommandOutput = CommandOutput.last_run, as
         x = lines[i]
         if x.startswith('\x1b]133;C'):
             lines[i] = x.partition('\\')[-1]
+    if add_placements and as_ansi:
+        lines.insert(0, screen.pager_virtual_placements())
     return ''.join(lines)
 
 
@@ -995,6 +1011,14 @@ class Window:
         self.last_cmd_cmdline = ''
         self.last_cmd_exit_status = 0
         self.actions_on_close: list[Callable[['Window'], None]] = []
+        # Like actions_on_close, but they only report on the window to whoever
+        # launched it, so unlike actions_on_close they do not prevent the window
+        # from being serialized, see launch()
+        self.reporting_actions_on_close: list[Callable[['Window'], None]] = []
+        # The token the run-shell kitten reports the exit of the program
+        # launched with --hold with, and the callback for the wait status of the
+        # program, see launch()
+        self.on_held_program_exit: tuple[bytes, Callable[[int], None]] | None = None
         self.actions_on_focus_change: list[Callable[['Window', bool], None]] = []
         self.actions_on_removal: list[Callable[['Window'], None]] = []
         self.current_marker_spec: tuple[str, str | tuple[tuple[int, str], ...]] | None = None
@@ -2080,8 +2104,21 @@ class Window:
 
     def program_status_report(self, raw_data: memoryview) -> None:
         # OSC 7501 https://www.superlogical.com/rex/docs/build/program-status
-        from .program_status import InvalidReport
+        from .program_status import InvalidReport, process_exit_report
 
+        if self.on_held_program_exit is not None and (report := process_exit_report(raw_data)) is not None:
+            from secrets import compare_digest
+
+            token, cb = self.on_held_program_exit
+            status, reported_token = report
+            if compare_digest(token, reported_token):
+                self.on_held_program_exit = None
+                try:
+                    cb(status)
+                except Exception:
+                    import traceback
+
+                    traceback.print_exc()
         try:
             reply, changed = self.program_status.handle_escape_code(raw_data)
         except InvalidReport as e:
@@ -2308,6 +2345,11 @@ class Window:
         self.kitten_result_processors.append(callback)
 
     def handle_overlay_ready(self, msg: memoryview) -> None:
+        # The scrollback pager is ready, on the screen it places the images of
+        # the scrollback on, see Boss.display_scrollback()
+        if self.screen.receive_images_for_pager():
+            # with which the pager reads the data of the images, to save them
+            self.screen.grant_image_read_token(os.urandom(32))
         tab = self.tabref()
         if tab is not None:
             tab.move_window_to_top_of_group(self)
@@ -2655,12 +2697,20 @@ class Window:
             del self.screen
 
     def as_text(
-        self, as_ansi: bool = False, add_history: bool = False, add_wrap_markers: bool = False, alternate_screen: bool = False, add_cursor: bool = False
+        self,
+        as_ansi: bool = False,
+        add_history: bool = False,
+        add_wrap_markers: bool = False,
+        alternate_screen: bool = False,
+        add_cursor: bool = False,
+        add_placements: bool = False,
     ) -> str:
-        return as_text(self.screen, as_ansi, add_history, add_wrap_markers, alternate_screen, add_cursor)
+        return as_text(self.screen, as_ansi, add_history, add_wrap_markers, alternate_screen, add_cursor, add_placements)
 
-    def cmd_output(self, which: CommandOutput = CommandOutput.last_run, as_ansi: bool = False, add_wrap_markers: bool = False) -> str:
-        return cmd_output(self.screen, which, as_ansi, add_wrap_markers)
+    def cmd_output(
+        self, which: CommandOutput = CommandOutput.last_run, as_ansi: bool = False, add_wrap_markers: bool = False, add_placements: bool = False
+    ) -> str:
+        return cmd_output(self.screen, which, as_ansi, add_wrap_markers, add_placements)
 
     def get_cwd_of_child(self, oldest: bool = False) -> str | None:
         return self.child.get_foreground_cwd(oldest) or self.child.current_cwd
@@ -3058,10 +3108,13 @@ class Window:
 
     @ac('sc', 'Show scrollback in a pager like less')
     def show_scrollback(self) -> Optional['Window']:
-        text = self.as_text(as_ansi=True, add_history=True, add_wrap_markers=True)
+        boss = get_boss()
+        # the images of the main screen are in its text only, see as_text()
+        with_images = not self.screen.is_using_alternate_linebuf() and boss.scrollback_pager_shows_images()
+        text = self.as_text(as_ansi=True, add_history=True, add_wrap_markers=True, add_placements=with_images)
         data = self.pipe_data(text, has_wrap_markers=True)
         cursor_on_screen = self.screen.scrolled_by < self.screen.lines - self.screen.cursor.y
-        return get_boss().display_scrollback(self, data['text'], data['input_line_number'], report_cursor=cursor_on_screen)
+        return boss.display_scrollback(self, data['text'], data['input_line_number'], report_cursor=cursor_on_screen, with_images=with_images)
 
     @ac(
         'sc',
@@ -3085,9 +3138,11 @@ class Window:
                 w.send_key('enter')
 
     def show_cmd_output(self, which: CommandOutput, title: str = 'Command output', as_ansi: bool = True, add_wrap_markers: bool = True) -> None:
-        text = self.cmd_output(which, as_ansi=as_ansi, add_wrap_markers=add_wrap_markers)
+        boss = get_boss()
+        with_images = as_ansi and not self.screen.is_using_alternate_linebuf() and boss.scrollback_pager_shows_images()
+        text = self.cmd_output(which, as_ansi=as_ansi, add_wrap_markers=add_wrap_markers, add_placements=with_images)
         text = text.replace('\r\n', '\n').replace('\r', '\n')
-        get_boss().display_scrollback(self, text, title=title, report_cursor=False)
+        boss.display_scrollback(self, text, title=title, report_cursor=False, with_images=with_images)
 
     @ac(
         'sc',

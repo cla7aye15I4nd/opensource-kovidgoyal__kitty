@@ -13,6 +13,7 @@ import (
 
 	"github.com/kovidgoyal/kitty/tools/config"
 	"github.com/kovidgoyal/kitty/tools/tui"
+	"github.com/kovidgoyal/kitty/tools/tui/graphics"
 	"github.com/kovidgoyal/kitty/tools/tui/loop"
 	"github.com/kovidgoyal/kitty/tools/wcswidth"
 )
@@ -59,6 +60,15 @@ type app struct {
 	// Whether the screen is to be cleared before it is drawn
 	clear_pending bool
 	smooth        smooth_scroll
+	// The images placed in the terminal, and the number of virtual placements sent, see images.go
+	images       images_state
+	virtual_sent int
+	// The token to read the data of the images the terminal has with, if
+	// it gave one, and the save that waits for it, if any, see save.go
+	image_read_token []byte
+	saving           *pending_save
+	// The timers of a save, the loop, except in tests
+	timers config.Timers
 	// What is being typed in the status line, if anything, and whether a
 	// search is for a regular expression
 	prompt *prompt
@@ -100,7 +110,7 @@ type app struct {
 
 // A pager showing the input, which is read by another goroutine
 func new_app(lp *loop.Loop, conf *Config, src *Source, name string, follow bool) *app {
-	ans := &app{lp: lp, conf: conf, src: src, view: NewView(src, follow), name: name, was_at_end: true, term: loop_terminal{lp}, start_line: -1, cursor_line: -1}
+	ans := &app{lp: lp, conf: conf, src: src, view: NewView(src, follow), name: name, was_at_end: true, term: loop_terminal{lp}, timers: lp, start_line: -1, cursor_line: -1}
 	ans.mouse = config.MouseShortcutTracker{Actions: conf.MouseShortcuts, Dispatch: ans.dispatch_mouse_action, Timers: lp}
 	ans.view.SetSelection(ans.selection_bounds, colors_style(conf.Select_fg, conf.Select_bg))
 	return ans
@@ -193,6 +203,7 @@ func (self *app) rows_changed_selection() {
 func (self *app) set_size(sz loop.ScreenSize) {
 	self.columns = max(1, sz.WidthCells)
 	self.cell_width, self.cell_height = int(sz.CellWidth), int(sz.CellHeight)
+	self.view.SetCellSize(self.cell_width, self.cell_height)
 	self.painted = make([]string, sz.HeightCells-min(sz.HeightCells, status_rows))
 	self.blank_row = strings.Repeat(" ", int(self.columns))
 	// the terminal removes smooth scroll regions when it is resized
@@ -202,6 +213,11 @@ func (self *app) set_size(sz loop.ScreenSize) {
 
 // Called when the terminal replies to a query
 func (self *app) on_escape_code(etype loop.EscapeCodeType, payload []byte) error {
+	if etype == loop.APC {
+		if gc := graphics.GraphicsCommandFromAPC(payload); gc != nil {
+			return self.on_graphics_reply(gc)
+		}
+	}
 	if etype != loop.OSC {
 		return nil
 	}
@@ -257,6 +273,11 @@ func (self *app) draw_later(wait time.Duration) error {
 // changes to it scroll the view to the end, if it was there when drawn.
 func (self *app) apply_input_changes() error {
 	if self.input_changed.Swap(false) {
+		if generation, _, _ := self.src.State(); generation != self.view.generation {
+			// the images of the input replaced, see images.go
+			self.images.reset(self.term)
+			self.virtual_sent = 0
+		}
 		if self.start_line > -1 {
 			if err := self.view.SourceChanged(false); err != nil {
 				return err
@@ -362,6 +383,8 @@ func (self *app) dispatch_action(name, args string) (err error) {
 		}
 	case "goto_line":
 		return self.start_prompt(':')
+	case "save":
+		return self.start_prompt('s')
 	default:
 		return fmt.Errorf("Unknown action: %#v", name)
 	}
@@ -563,6 +586,9 @@ func (self *app) draw() (err error) {
 	if self.clear_pending {
 		self.term.clear_screen()
 		self.clear_pending = false
+		// clearing the screen can delete the images on it, and after a
+		// resize where the terminal has them is not known
+		self.images.forget_positions()
 	}
 	sm := &self.smooth
 	if sm.defined && sm.offset != 0 && self.rows_changed(frame.Rows) {
@@ -576,6 +602,7 @@ func (self *app) draw() (err error) {
 	if sm.supported && !sm.defined {
 		self.define_region(false)
 	}
+	self.paint_images(frame)
 	return nil
 }
 

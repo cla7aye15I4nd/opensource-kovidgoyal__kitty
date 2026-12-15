@@ -315,23 +315,42 @@ func (self *Parser) consume_string(data []byte) []byte {
 				self.finish_string(nil)
 				return data[1:]
 			}
+			// C checks the length at a backslash that does not end the code,
+			// as well as at the end of the input
+			if len(self.pending)+i+1 > max_escape_code_length {
+				self.pending = append(self.pending, data[:i+1]...)
+				self.string_too_long()
+				return data[i+1:]
+			}
 		}
 	}
 	self.pending = append(self.pending, data...)
-	if n := len(self.pending); n > max_escape_code_length {
-		if self.state == state_osc && is_osc_52(self.pending) {
-			// An OSC 52 that is too long is sent in parts, the rest is a new OSC 52 with an empty first field
-			last := self.pending[n-1]
-			self.dispatch_osc(self.pending[:n-1], true)
-			// a new slice so that the large buffer of the part is freed
-			self.pending = []byte{'5', '2', ';', ';', last}
-			return nil
-		}
-		self.errorf("%s escape code too long (%d bytes), ignoring it", self.state, n)
-		self.state = state_normal
-		self.pending = nil
+	// An ESC at the end of the input can be the start of an ST that is not
+	// here yet, so it does not count, as in C
+	n := len(self.pending)
+	if n > 0 && self.pending[n-1] == esc {
+		n--
+	}
+	if n > max_escape_code_length {
+		self.string_too_long()
 	}
 	return nil
+}
+
+// Handle the code in self.pending, which is too long and not complete
+func (self *Parser) string_too_long() {
+	n := len(self.pending)
+	if self.state == state_osc && is_osc_52(self.pending) {
+		// An OSC 52 that is too long is sent in parts, the rest is a new OSC 52 with an empty first field
+		last := self.pending[n-1]
+		self.dispatch_osc(self.pending[:n-1], true)
+		// a new slice so that the large buffer of the part is freed
+		self.pending = []byte{'5', '2', ';', ';', last}
+		return
+	}
+	self.errorf("%s escape code too long (%d bytes), ignoring it", self.state, n)
+	self.state = state_normal
+	self.pending = nil
 }
 
 // code is the end of the code, the start is in self.pending, if the code was
@@ -366,13 +385,13 @@ func (self *Parser) dispatch_string(s vte_state, code []byte) {
 	}
 }
 
-func (self *Parser) commit_csi_param() bool {
-	c := &self.csi
+// Add the parameter whose digits were parsed, if any. Returns false if there
+// are too many, for the caller to report, so that this can be inlined.
+func (c *parsed_csi) commit_param() bool {
 	if c.num_digits == 0 {
 		return true
 	}
 	if c.num_params >= max_csi_params {
-		self.h.Error("CSI escape code has too many parameters, ignoring it")
 		return false
 	}
 	c.params[c.num_params] = int32(c.mult * int64(c.accumulator))
@@ -381,8 +400,38 @@ func (self *Parser) commit_csi_param() bool {
 	return true
 }
 
+func (self *Parser) too_many_csi_params() {
+	self.h.Error("CSI escape code has too many parameters, ignoring it")
+}
+
 func (self *Parser) invalid_csi_char(ch byte) {
 	self.errorf("Invalid character in CSI: %s (0x%x), ignoring the sequence", csi_letter(ch), ch)
+}
+
+// Consume the digits and semicolons of the parameters of a CSI code, which
+// are most of its bytes, starting at data[i], without going through the
+// states of consume_csi() for each. Returns the index of the first byte that
+// is neither, and false if the code has too many parameters.
+func (self *Parser) consume_csi_params(data []byte, i int) (int, bool) {
+	c := &self.csi
+	for ; i < len(data); i++ {
+		switch ch := data[i]; {
+		case '0' <= ch && ch <= '9':
+			c.add_digit(ch)
+		case ch == ';':
+			if c.num_digits == 0 {
+				c.num_digits++ // Empty means zero
+			}
+			if !c.commit_param() {
+				self.too_many_csi_params()
+				return i + 1, false
+			}
+			c.set_sub_param(c.num_params, false)
+		default:
+			return i, true
+		}
+	}
+	return i, true
 }
 
 // Consume the bytes of a CSI code, returns the data after it, if it ended
@@ -438,6 +487,12 @@ func (self *Parser) consume_csi(data []byte) []byte {
 			return self.finish_csi(data[i:])
 		case csi_body:
 			switch {
+			case '0' <= ch && ch <= '9', ch == ';':
+				// the digits and semicolons that follow are consumed in one go
+				var ok bool
+				if i, ok = self.consume_csi_params(data, i-1); !ok {
+					return self.finish_csi(data[i:])
+				}
 			case is_csi_embedded_control(ch):
 				self.draw_control(ch)
 			case is_csi_secondary(ch):
@@ -445,7 +500,8 @@ func (self *Parser) consume_csi(data []byte) []byte {
 					c.mult = -1
 					c.num_digits = 1
 				} else {
-					if !self.commit_csi_param() {
+					if !c.commit_param() {
+						self.too_many_csi_params()
 						return self.finish_csi(data[i:])
 					}
 					c.secondary = ch
@@ -456,30 +512,18 @@ func (self *Parser) consume_csi(data []byte) []byte {
 					c.num_digits = 0
 					c.secondary = '-'
 				}
-				if !self.commit_csi_param() {
+				if !c.commit_param() {
+					self.too_many_csi_params()
 					return self.finish_csi(data[i:])
 				}
 				c.is_valid, c.trailer = true, ch
 				return self.finish_csi(data[i:])
 			case ch == ':':
-				if !self.commit_csi_param() {
+				if !c.commit_param() {
+					self.too_many_csi_params()
 					return self.finish_csi(data[i:])
 				}
 				c.set_sub_param(c.num_params, true)
-			case ch == ';':
-				if c.num_digits == 0 {
-					c.num_digits++ // Empty means zero
-				}
-				if !self.commit_csi_param() {
-					return self.finish_csi(data[i:])
-				}
-				c.set_sub_param(c.num_params, false)
-			case '0' <= ch && ch <= '9':
-				c.add_digit(ch)
-				for i < len(data) && '0' <= data[i] && data[i] <= '9' {
-					c.add_digit(data[i])
-					i++
-				}
 			default:
 				self.invalid_csi_char(ch)
 				return self.finish_csi(data[i:])

@@ -531,6 +531,29 @@ class VisualSelect:
             focus_os_window(self.prev_os_window_id, True)
 
 
+def pager_cmd_shows_images(cmd: Sequence[str]) -> bool:
+    # The kitten pager shows the images of the scrollback, which is then
+    # written with the placements of its images, see Boss.display_scrollback(),
+    # when its role is scrollback, as it then tells kitty that it is ready for
+    # the images
+    cmd = list(cmd)
+    if not cmd:
+        return False
+    exe = os.path.basename(cmd[0])
+    if exe == 'kitten' and cmd[1:2] == ['pager']:
+        args = cmd[2:]
+    elif exe == 'kitty' and cmd[1:3] == ['+kitten', 'pager']:
+        args = cmd[3:]
+    else:
+        return False
+    for i, arg in enumerate(args):
+        if arg == '--':
+            break
+        if arg == '--role=scrollback' or (arg == '--role' and args[i + 1 : i + 2] == ['scrollback']):
+            return True
+    return False
+
+
 class Boss:
     def __init__(
         self,
@@ -1319,7 +1342,7 @@ class Boss:
         window.child_died, window.child_exit_status = child_died, exit_status
         window.child_exit_code = os.waitstatus_to_exitcode(exit_status)
         with self.suppress_focus_change_events():
-            for close_action in window.actions_on_close:
+            for close_action in (*window.reporting_actions_on_close, *window.actions_on_close):
                 try:
                     close_action(window)
                 except Exception:
@@ -1351,7 +1374,7 @@ class Boss:
                     import traceback
 
                     traceback.print_exc()
-            del window.actions_on_close[:], window.actions_on_removal[:]
+            del window.actions_on_close[:], window.reporting_actions_on_close[:], window.actions_on_removal[:]
 
         window = self.active_window
         if window is not prev_active_window:
@@ -2878,7 +2901,13 @@ class Boss:
                 s.shutdown(socket.SHUT_RDWR)
             s.close()
 
-    def display_scrollback(self, window: Window, data: bytes | str, input_line_number: int = 0, title: str = '', report_cursor: bool = True) -> Window | None:
+    def scrollback_pager_shows_images(self) -> bool:
+        return pager_cmd_shows_images(get_options().scrollback_pager)
+
+    def display_scrollback(
+        self, window: Window, data: bytes | str, input_line_number: int = 0, title: str = '', report_cursor: bool = True, with_images: bool = False
+    ) -> Window | None:
+        # with_images: data places the images of window, see Window.as_text(), which are copied to the window of the pager
 
         def prepare_arg(x: str) -> str:
             x = x.replace('INPUT_LINE_NUMBER', str(input_line_number))
@@ -2899,9 +2928,15 @@ class Boss:
         tab = self.active_tab
         if tab is not None:
             bdata = data.encode('utf-8') if isinstance(data, str) else data
-            return tab.new_special_window(
+            w = tab.new_special_window(
                 SpecialWindow(cmd, bdata, title or _('History'), overlay_for=window.id, cwd=window.cwd_of_child), copy_colors_from=self.active_window
             )
+            if w is not None and with_images:
+                # The images are copied now, so that they are those the text
+                # places, and given to the pager when it is ready, as it then
+                # uses the screen it places them on, see Window.handle_overlay_ready()
+                w.screen.copy_images_for_pager(window.screen)
+            return w
         return None
 
     @ac('misc', 'Edit the kitty.conf config file in your favorite text editor')

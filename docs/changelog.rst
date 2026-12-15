@@ -335,6 +335,10 @@ Detailed list of changes
   with a wide character being dropped when shortening paths in the progress
   display (:pull:`11104`)
 
+- Wayland: Fix a modifier key released after focus moved to another window
+  still being applied to mouse events, such as scrolling, in the unfocused
+  kitty window (:iss:`11113`)
+
 - Wayland/X11: Fix programs dragging data into kitty not being told the
   correct result of the drop, and dropping files into programs such as the
   dnd kitten failing silently on X11 (:iss:`10944`)
@@ -369,10 +373,23 @@ Detailed list of changes
 - XWayland: Fix touchpad scrolling being too slow or too fast when both a
   touchpad and a mouse wheel are used (:iss:`10938`)
 
+- macOS: Fix cancelled dictation text reappearing shortly after pressing
+  Escape (:pull:`10860`)
+
 - macOS: Fix the Paste menu not working with non-text clipboard data when
   the terminal application enables enhanced paste events, and the working
   directory of a different process sometimes being used for new windows
   (:pull:`11005`)
+
+- Line editing in kittens: Fix moving or deleting several words at once with a
+  numeric argument putting the cursor in the wrong place or crashing, and
+  deleting several space delimited words across a line break deleting the wrong
+  text (:pull:`11106`)
+
+- :code:`kitten @ launch`: A new :option:`kitten @ launch --capture-output` option to get the output of
+  the program along with its exit code when using :option:`kitten @ launch --wait-for-child-to-exit`,
+  which now reports the exit code of the program, not of the shell run after it, with
+  :option:`kitten @ launch --hold` (:iss:`11108`)
 
 
 0.51.1 [2026-11-23]

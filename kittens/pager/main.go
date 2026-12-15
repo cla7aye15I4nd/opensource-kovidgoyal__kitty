@@ -2,9 +2,6 @@
 
 package pager
 
-// TODO:
-// Display images when used as scrollback pager
-
 import (
 	"fmt"
 	"os"
@@ -60,6 +57,8 @@ func main(_ *cli.Command, opts *Options, args []string) (rc int, err error) {
 		return 1, err
 	}
 	src := NewSource()
+	// only kitty gives the pager images, see images.go
+	src.SetTerminalImages(opts.Role == "scrollback")
 	app := new_app(lp, conf, src, name, opts.Follow)
 	app.open_link_with = opts.OpenLinkWith
 	app.set_start(opts.Line, opts.CursorLine, opts.CursorColumn)
@@ -74,6 +73,10 @@ func main(_ *cli.Command, opts *Options, args []string) (rc int, err error) {
 		lp.SetWindowTitle(name)
 		lp.QuerySmoothScrolling()
 		lp.QueryHorizontalSmoothScrolling()
+		if opts.Role == "scrollback" {
+			// kitty then gives the pager the images of the scrollback, on the screen used, see images.go
+			lp.SendOverlayReady()
+		}
 		// also queries the capabilities, the colors of the terminal, to
 		// highlight with, so the input is read once they are known
 		if err := app.query_open_url_support(); err != nil {
