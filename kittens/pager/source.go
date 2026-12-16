@@ -5,6 +5,7 @@ package pager
 import (
 	"bytes"
 	"fmt"
+	"io"
 	"maps"
 	"slices"
 	"sync"
@@ -216,6 +217,9 @@ type Source struct {
 	// Whether the terminal has the images that the input places without
 	// transmitting them, see SetTerminalImages()
 	terminal_images bool
+	// Whether the input has only printable ASCII chars and newlines, so
+	// that each line is the text of its bytes, see Search.run_plain()
+	plain bool
 }
 
 // An empty source
@@ -236,7 +240,7 @@ func NewSource() *Source {
 }
 
 func (self *Source) reset() {
-	self.chunks, self.size = nil, 0
+	self.chunks, self.size, self.plain = nil, 0, true
 	self.checkpoints = []checkpoint{{safe: true, clear_of_images: true}}
 	self.next_checkpoint, self.newlines_since_checkpoint = self.checkpoint_interval, 0
 	self.scanner = &scan_handler{reach: -1, store: vt.NewImages(), in_terminal: map[uint32]bool{}, terminal_images: self.terminal_images}
@@ -266,7 +270,25 @@ func (self *Source) Feed(data []byte) {
 		rest = rest[n:]
 	}
 	self.size += int64(len(data))
+	self.plain = self.plain && is_plain_text(data)
 	self.scan(data, start)
+}
+
+// Whether data has only printable ASCII chars and newlines
+func is_plain_text(data []byte) bool {
+	for _, b := range data {
+		if (b < ' ' || b > '~') && b != '\n' {
+			return false
+		}
+	}
+	return true
+}
+
+// Whether the input of the generation has only printable ASCII chars and newlines so far
+func (self *Source) IsPlain(generation uint64) bool {
+	self.lock.Lock()
+	defer self.lock.Unlock()
+	return self.plain && generation == self.generation
 }
 
 // Parse data, which starts at offset in the input, adding checkpoints
@@ -402,4 +424,17 @@ func (self *Source) DataAt(generation uint64, offset int64, limit int) []byte {
 		end = start + max(0, limit)
 	}
 	return c[start:end]
+}
+
+// Write all of the data to w
+func (self *Source) WriteTo(w io.Writer) (n int64, err error) {
+	self.lock.Lock()
+	defer self.lock.Unlock()
+	for _, c := range self.chunks {
+		m, err := w.Write(c)
+		if n += int64(m); err != nil {
+			return n, err
+		}
+	}
+	return n, nil
 }

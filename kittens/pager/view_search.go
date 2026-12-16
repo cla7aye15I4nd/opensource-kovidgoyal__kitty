@@ -118,7 +118,7 @@ func (self *View) match_marks(w *window, top, bottom int) map[int][]match_mark {
 		}
 		if !known {
 			// a line the search has not got to yet, or of which only some text is known
-			found = find_in_line(s.re, line, lt.text, found[:0])
+			found = find_in_line(s.re, line, lt.text, found[:0], -1)
 			matches = found
 		}
 		for _, m := range matches {
@@ -197,6 +197,19 @@ func (self *View) ShowMatch(m Match) error {
 		self.current_at = match_position{column: column}
 	}
 	return self.clamp()
+}
+
+// The first cell of the match that was gone to, see ShowMatch(), ok is false
+// if there is none, or its cell is not known in the layout of the view
+func (self *View) CurrentMatchStart() (pos TextPos, ok bool) {
+	ca := self.current_at
+	switch {
+	case !self.has_current || ca.wrap != self.wrap || ca.wrap && ca.columns != self.columns:
+		return pos, false
+	case ca.wrap:
+		return TextPos{self.current.Line, ca.row, ca.column}, true
+	}
+	return TextPos{self.current.Line, 0, ca.column}, true
 }
 
 // Whether the match that was gone to is still shown, in the rows top up to

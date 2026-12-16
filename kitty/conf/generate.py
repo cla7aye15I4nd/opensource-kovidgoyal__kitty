@@ -749,6 +749,29 @@ def gen_go_code(defn: Definition) -> str:
         a(f'default: return ans, fmt.Errorf("%#v is not a valid value for %s. Valid values are: %s", val, "{c}", "{vals}")')
         a('}}')
 
+    if keyboard_shortcuts and defn.has_shortcut_titles:
+        a('// The titles of the actions of the default keyboard shortcuts, by their name and arguments, as in the docs')
+        a('var KeyboardShortcutTitles = map[string]string{')
+        seen = set()
+        for sc in keyboard_shortcuts:
+            _, leftover = parse_options_for_map(sc.parseable_text)
+            action = ' '.join(leftover.split(None, 1)[1].split())
+            if action not in seen:
+                seen.add(action)
+                a(f'"{serialize_as_go_string(action)}": "{serialize_as_go_string(sc.short_text)}",')
+        a('}')
+    if mouse_shortcuts and defn.has_shortcut_titles:
+        a('// The titles of the actions of the default mouse shortcuts, by their name and arguments, as in the docs')
+        a('var MouseShortcutTitles = map[string]string{')
+        seen = set()
+        for mm in mouse_shortcuts:
+            if isinstance(mm, MouseMapping) and mm.add_to_default:
+                action = ' '.join(mm.action_def.split())
+                if action not in seen:
+                    seen.add(action)
+                    a(f'"{serialize_as_go_string(action)}": "{serialize_as_go_string(mm.short_text)}",')
+        a('}')
+
     has_parsers = bool(go_parsers or keyboard_shortcuts or mouse_shortcuts)
     a('func (c *Config) Parse(key, val string) (err error) {')
     if has_parsers:

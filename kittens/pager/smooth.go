@@ -38,6 +38,9 @@ type terminal interface {
 	// Scroll the region to the position, in pixels
 	scroll_region_to(pos int)
 	remove_region()
+	// Show the cursor in the zero based cell, or hide it
+	show_cursor(x, y int)
+	hide_cursor()
 }
 
 // The terminal of the loop
@@ -66,6 +69,13 @@ func (self loop_terminal) scroll_region_to(pos int) {
 func (self loop_terminal) remove_region() { self.lp.RemoveSmoothScrollRegion(region_id) }
 
 func (self loop_terminal) write(text string) { self.lp.QueueWriteString(text) }
+
+func (self loop_terminal) show_cursor(x, y int) {
+	self.lp.MoveCursorTo(x+1, y+1)
+	self.lp.SetCursorVisible(true)
+}
+
+func (self loop_terminal) hide_cursor() { self.lp.SetCursorVisible(false) }
 
 // The smooth scroll region the rows are shown in, see
 // docs/smooth-scrolling-protocol.rst. Scrolling moves the cells of the rows on
@@ -192,7 +202,7 @@ func (self *app) scroll_smoothly(horizontal bool, pixels float64) (err error) {
 	sm.first += moved
 	self.term.scroll_region_to(sm.pos)
 	self.images.moved(moved, horizontal)
-	frame, err := v.Render()
+	frame, err := self.render()
 	if err != nil {
 		return err
 	}
