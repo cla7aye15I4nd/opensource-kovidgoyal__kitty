@@ -106,9 +106,25 @@ func main(_ *cli.Command, opts *Options, args []string) (rc int, err error) {
 	app.regex = opts.Regex
 	app.line_numbers = opts.LineNumbers
 	app.start_commands = start_commands
+	sb_opts, sb_err := scrollbar_options_for(conf.Scrollbar, func(handler func(key, val string) error) error {
+		return config.ReadKittyConfig(handler)
+	})
+	app.scrollbar.opts = sb_opts
+	if sb_err != nil {
+		// as kitty does, the options that are not valid have the defaults
+		app.message = "The scrollbar options of kitty.conf: " + strings.ReplaceAll(sb_err.Error(), "\n", "; ")
+	}
+	mouse_tracking := loop.BUTTONS_AND_DRAG_MOUSE_TRACKING
+	if app.scrollbar.opts != nil && app.scrollbar.opts.hover_matters() {
+		// the scrollbar changes when the mouse is over it
+		mouse_tracking = loop.FULL_MOUSE_TRACKING
+	}
 	// The serials of the events are needed to ask the terminal to open hyperlinks
-	lp.MouseTrackingMode(loop.BUTTONS_AND_DRAG_MOUSE_TRACKING).DetailedMouseEvents().ReportKeySerials()
+	lp.MouseTrackingMode(mouse_tracking).DetailedMouseEvents().ReportKeySerials()
 	lp.OnInitialize = func() (string, error) {
+		if app.scrollbar.opts != nil {
+			lp.QueueWriteString(query_terminal_colors())
+		}
 		lp.SetCursorVisible(false)
 		lp.AllowLineWrapping(false)
 		lp.SetWindowTitle(name)
@@ -226,6 +242,8 @@ func fits_in_window(f *os.File, src *Source, opts input_options) (fits bool, err
 // wrapped, as the terminal wraps them when the input is written to it
 func fits_in_size(src *Source, columns, height uint) (bool, error) {
 	v := NewView(src, false)
+	// only whether it is at the end is needed
+	v.no_row_count = true
 	if err := v.SetSize(columns, height); err != nil {
 		return false, err
 	}

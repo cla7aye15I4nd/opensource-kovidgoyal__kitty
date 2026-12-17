@@ -97,6 +97,8 @@ type app struct {
 	jump *pending_jump
 	// The last frame drawn
 	frame Frame
+	// The scrollbar, see scrollbar.go
+	scrollbar scrollbar_state
 	// The text selected
 	selection tui.MouseSelection
 	// The block of the selection, if it is a block, see select_block
@@ -213,6 +215,12 @@ func new_app(lp *loop.Loop, conf *Config, src *Source, name string, follow bool)
 	// the colors of the terminal are taken to be dark until it tells
 	colors := colors_for(conf, false)
 	ans.colors = &colors
+	ans.scrollbar.colors = &terminal_colors{}
+	// the images of the scrollbar do not have the ids of those of the input shown
+	ans.scrollbar.in_use = func(ids ...uint32) bool { return ans.src.ImageIdsUsed(ids...) }
+	// the rows of the input are counted by a goroutine, which wakes up the
+	// loop when it is done, so that they are drawn, see rows.go
+	ans.view.rows_counted = func() { lp.WakeupMainThread() }
 	ans.view.SetSelection(ans.selection_bounds, ans.colors.selection_style)
 	ans.hint = status_hint(conf, "help", "help")
 	return ans
@@ -399,9 +407,23 @@ func (self *app) start_in(mode, pattern string) error {
 	return self.draw()
 }
 
+// The terminal deleted the images of the screen of the pager, as it does when
+// it is shown again after the pager was suspended, and where the mouse is is
+// not known, so the scrollbars of the pager and of the help are drawn again
+func (self *app) scrollbars_lost() {
+	for _, a := range []*app{self, self.help} {
+		if a != nil {
+			a.scrollbar.reset()
+			a.scrollbar_pointer(0, false)
+			a.scrollbar.hovering, a.scrollbar.dragging = false, false
+		}
+	}
+}
+
 // Called when the pager resumes after it was suspended, the terminal then
 // shows the screen it showed before the pager
 func (self *app) on_resume() error {
+	self.scrollbars_lost()
 	return self.on_resize(loop.ScreenSize{}, loop.ScreenSize{})
 }
 
@@ -414,6 +436,12 @@ func (self *app) on_escape_code(etype loop.EscapeCodeType, payload []byte) error
 	}
 	if etype != loop.OSC {
 		return nil
+	}
+	if self.scrollbar.colors.on_reply(payload) {
+		if self.scrollbar.opts == nil {
+			return nil
+		}
+		return self.draw()
 	}
 	if r, ok := loop.ParseOpenURLResponse(payload); ok {
 		return self.on_open_url_response(r)
@@ -534,7 +562,7 @@ func (self *app) dispatch_action(name, args string) (err error) {
 			}
 		case "percent":
 			self.remember_position()
-			err = v.ScrollToLine(v.NumLines() * min(count, 100) / 100)
+			err = v.ScrollToPercent(count)
 		case "next-page":
 			err = scroll_by_count(v, count, v.ScrollPages, 1)
 		case "prev-page":
@@ -948,6 +976,7 @@ func (self *app) draw() (err error) {
 		// clearing the screen can delete the images on it, and after a
 		// resize where the terminal has them is not known
 		self.images.forget_positions()
+		self.scrollbar.forget_positions()
 	}
 	sm := &self.smooth
 	if sm.defined && sm.offset != 0 && self.rows_changed(frame.Rows) {
@@ -962,6 +991,7 @@ func (self *app) draw() (err error) {
 		self.define_region(false)
 	}
 	self.paint_images(frame)
+	self.paint_scrollbar(&frame)
 	// the cursor of cursor mode is that of the terminal
 	if self.visual != nil && self.prompt == nil {
 		self.term.show_cursor(self.gutter+self.visual.x, self.visual.y)

@@ -166,7 +166,9 @@ Detailed list of changes
   default :opt:`scrollback_pager`, for showing the output of commands, searching
   the scrollback and showing the :code:`--help` of kitty and the kittens, except
   inside :program:`tmux`, where the help is printed. It shows the images in the
-  scrollback and re-wraps its lines when resized. Other pagers can use these
+  scrollback and re-wraps its lines when resized. It has a scrollbar that looks
+  and behaves like that of kitty windows, controlled by the scrollbar options in
+  :file:`kitty.conf`, see :opt:`kitten-pager.scrollbar`. Other pagers can use these
   features with :code:`KITTY_PAGER_FEATURES`, see :ref:`scrollback_pager_features`
 
 - A new :doc:`choose-app kitten </kittens/choose-app>` to choose the
@@ -404,6 +406,10 @@ Detailed list of changes
 - :option:`launch --keep-focus`: Fix kitty being raised and taking the focus
   from the application in use when a window, OS window or panel is launched
   while kitty does not have the focus (:iss:`11127`)
+
+- Text sizing protocol: Fix text at a fractional scale not filling its cells
+  exactly, leaving gaps or clipping the last character, depending on the font
+  and its size (:iss:`11129`)
 
 
 0.51.1 [2026-11-23]
