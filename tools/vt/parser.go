@@ -161,6 +161,9 @@ type Parser struct {
 	dnd           DnDCommand
 	smooth_scroll SmoothScrollCommand
 	glyph         GlyphCommand
+	// When set, Unfinished() is kept up to date
+	KeepUnfinished bool
+	unfinished     []byte
 }
 
 func NewParser(h Handler) *Parser {
@@ -172,6 +175,69 @@ func NewParser(h Handler) *Parser {
 // newline behaves after it like a new parser would.
 func (self *Parser) InGroundState() bool { return self.state == state_normal }
 
+// Whether the bytes parsed so far end with a complete escape code or
+// character, so that nothing is waiting for the bytes after them
+func (self *Parser) Idle() bool { return self.state == state_normal && !self.decoder.InCharacter() }
+
+// The bytes parsed since the parser was last Idle(), those of an escape code
+// or char that it has not finished, if KeepUnfinished is set. Giving them to a
+// new parser puts it in the same state, so that it can parse what comes next
+// as this one would. Valid until the next call to Parse(). They are at most
+// max_escape_code_length bytes and a few more, as the parser drops longer
+// codes, after which it is Idle(), except an OSC 52, which it dispatches in
+// parts, then they are the part it has not dispatched, see string_too_long().
+func (self *Parser) Unfinished() []byte {
+	if intro := string_intro(self.state); intro != 0 && self.KeepUnfinished {
+		// the bytes of a string are those the parser keeps, see consume_string()
+		self.unfinished = append(append(self.unfinished[:0], esc, intro), self.pending...)
+	}
+	return self.unfinished
+}
+
+// The byte after the ESC that starts a string in state s, or zero if s is not
+// the state of a string
+func string_intro(s vte_state) byte {
+	switch s {
+	case state_osc:
+		return ']'
+	case state_dcs:
+		return 'P'
+	case state_apc:
+		return '_'
+	case state_pm:
+		return '^'
+	case state_sos:
+		return 'X'
+	}
+	return 0
+}
+
+// Keep the bytes since the parser was last idle, data was parsed, starting
+// with the ESC at seq_start, or -1 if none started an escape code in it
+func (self *Parser) keep_unfinished(data []byte, seq_start int) {
+	switch {
+	case self.Idle() || string_intro(self.state) != 0:
+		// those of a string are made from the bytes the parser keeps, by Unfinished()
+		self.unfinished = self.unfinished[:0]
+	case self.state == state_normal:
+		// a char cut in the middle, of at most four bytes, which started in data or before it
+		i := len(data) - 1
+		for i >= 0 && len(data)-i < 4 && data[i]&0xc0 == 0x80 {
+			i--
+		}
+		if i < 0 {
+			self.unfinished = append(self.unfinished, data...)
+		} else {
+			self.unfinished = append(self.unfinished[:0], data[i:]...)
+		}
+	case seq_start > -1:
+		self.unfinished = append(self.unfinished[:0], data[seq_start:]...)
+	default:
+		// an ESC code or a CSI, which the parser drops when it is longer than max_escape_code_length
+		self.unfinished = append(self.unfinished, data...)
+	}
+}
+
 func (self *Parser) errorf(format string, args ...any) {
 	self.h.Error(fmt.Sprintf(format, args...))
 }
@@ -179,6 +245,7 @@ func (self *Parser) errorf(format string, args ...any) {
 // Parse data, which is not retained, and call the handler. Escape codes and
 // UTF-8 sequences cut off at the end of data are completed by the next call.
 func (self *Parser) Parse(data []byte) {
+	all, seq_start := data, -1
 	for len(data) > 0 {
 		switch self.state {
 		case state_normal:
@@ -188,6 +255,7 @@ func (self *Parser) Parse(data []byte) {
 			}
 			data = data[self.decoder.NumConsumed:]
 			if found_esc {
+				seq_start = len(all) - len(data) - 1
 				self.state, self.esc_intermediate = state_esc, 0
 				// CSI is the most common code, skip the trip through consume_esc()
 				if len(data) > 0 && data[0] == '[' {
@@ -204,6 +272,9 @@ func (self *Parser) Parse(data []byte) {
 		default:
 			data = self.consume_string(data)
 		}
+	}
+	if self.KeepUnfinished {
+		self.keep_unfinished(all, seq_start)
 	}
 }
 
