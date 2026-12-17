@@ -49,16 +49,57 @@ opt(
     'github-dark',
     long_text="""
 The pygments color scheme to highlight the syntax of files with when the colors
-of the terminal are dark.
+of the terminal are dark. When the terminal switches between light and dark
+colors, the files are highlighted again in the other scheme.
 """,
 )
 
-opt('search_fg', 'black', option_type='to_color', long_text='The colors of the matches of a search')
-opt('search_bg', '#9a9a9a', option_type='to_color')
-opt('current_match_fg', 'black', option_type='to_color', long_text='The colors of the match of a search that was gone to')
-opt('current_match_bg', '#f9d71c', option_type='to_color')
-opt('select_fg', 'white', option_type='to_color', long_text='The colors of the text that is selected')
-opt('select_bg', '#2c599c', option_type='to_color')
+egr()  # }}}
+
+# colors {{{
+agr(
+    'colors',
+    'Colors',
+    """
+The colors can be any color name, or :code:`#rrggbb`, or similar, as in
+:file:`kitty.conf`, or a number from 0 to 255, for that color of the 256 color
+palette of the terminal, so that it suits the colors of the terminal. The
+options prefixed with :code:`dark_` are used when the colors of the terminal are
+dark, the others when they are light. When the terminal switches between light
+and dark colors, the colors change with it.
+""",
+)
+
+
+def color_opt(name: str, light: str, dark: str = '', long_text: str = '') -> None:
+    opt(name, light, option_type='to_color_or_index', long_text=long_text)
+    opt(f'dark_{name}', dark or light, option_type='to_color_or_index')
+
+
+color_opt('search_fg', 'black', long_text='The colors of the matches of a search')
+color_opt('search_bg', '#9a9a9a')
+color_opt('current_match_fg', 'black', long_text='The colors of the match of a search that was gone to')
+color_opt('current_match_bg', '#f9d71c')
+color_opt('select_fg', 'white', long_text='The colors of the text that is selected')
+color_opt('select_bg', '#2c599c')
+color_opt(
+    'status_fg',
+    'white',
+    long_text="""
+The colors of the name of the text, at the left of the status line. The mode of
+cursor mode, when it is on, is shown before it, in the colors of
+:opt:`current_match_fg <kitten-pager.current_match_fg>` and
+:opt:`current_match_bg <kitten-pager.current_match_bg>`.
+""",
+)
+color_opt('status_bg', '#3a6aad')
+color_opt(
+    'status_dim_fg',
+    '#333333',
+    '#d0d0d0',
+    long_text='The colors of the position in the text, after its name, and of the key of the help, at the right of the status line',
+)
+color_opt('status_dim_bg', '#d6d6d6', '#4a4a4a')
 egr()  # }}}
 
 # mouse {{{
@@ -343,6 +384,13 @@ The role the pager is used for. The default is a standard less like pager. With
 images in the scrollback.
 
 
+--title
+The name of the input, shown in the status line, and as the title of the
+window, instead of the name of its file, or :code:`STDIN`. As the
+:opt:`scrollback_pager` of kitty, it is the title of the window of the
+scrollback, followed by :code:`(history)`, for instance.
+
+
 --follow
 type=bool-set
 Keep showing the end of the text as it grows, if the end is shown. A file is
@@ -397,8 +445,10 @@ it is shown, else at the first match of :option:`--pattern`, if any.
 type=int
 default=0
 The line of the input to show at the top first, counting from one, as the
-INPUT_LINE_NUMBER of :opt:`scrollback_pager`. Nothing is shown until the input
-has the lines to fill the window from it, or ends.
+INPUT_LINE_NUMBER of :opt:`scrollback_pager`. With :option:`--wrap-markers`,
+it counts the rows of the screen the input came from, rather than its lines.
+Nothing is shown until the input has the lines to fill the window from it, or
+ends.
 
 
 --cursor-line
@@ -406,7 +456,7 @@ type=int
 default=0
 The line of the cursor of the screen the input came from, counting from one
 from the line of :option:`--line`, as the CURSOR_LINE of
-:opt:`scrollback_pager`. Selecting with the keyboard starts at the cursor,
+:opt:`scrollback_pager`, in rows of the screen, as :option:`--line`. Selecting with the keyboard starts at the cursor,
 while it is shown. Zero for no cursor.
 
 

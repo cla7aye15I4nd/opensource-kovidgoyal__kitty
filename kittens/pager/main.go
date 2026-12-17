@@ -52,12 +52,32 @@ func main(_ *cli.Command, opts *Options, args []string) (rc int, err error) {
 		}
 		name = args[0]
 	}
+	switch {
+	case opts.Title != "":
+		name = opts.Title
+	case opts.Role == "scrollback" && len(args) == 0:
+		name = "scrollback"
+	}
 	src := NewSource()
 	// only kitty gives the pager images, see images.go
 	src.SetTerminalImages(opts.Role == "scrollback")
 	in_opts := input_options{follow: opts.Follow, wrap_markers: opts.WrapMarkers}
-	// only regular files that are read once are highlighted, see read_input()
-	highlight := opts.Syntax == "auto" && len(args) > 0 && !opts.Follow && opts.Role != "scrollback"
+	// the colors change with those of the terminal, see colors.go
+	lp, err := loop.New(loop.ColorSchemeChangeNotifications)
+	if err != nil {
+		return 1, err
+	}
+	app := new_app(lp, conf, src, name, opts.Follow)
+	app.set_start(opts.Line, opts.CursorLine, opts.CursorColumn)
+	// the other files are read without the locator of the rows of the start, see files.go
+	app.file_opts.input = in_opts
+	if opts.WrapMarkers {
+		// the start is in the rows of the input, of which the first are read by fits_in_window()
+		in_opts.rows = app.set_start_rows()
+	}
+	// only regular files that are read once are highlighted, see read_input(),
+	// and not the text of a screen, which has wrap markers
+	highlight := opts.Syntax == "auto" && len(args) > 0 && !opts.Follow && opts.Role != "scrollback" && !opts.WrapMarkers
 	if opts.QuitIfOneScreen && !opts.Follow && len(args) < 2 {
 		if fits, err := fits_in_window(input_file, src, in_opts); err != nil || fits {
 			if err == nil {
@@ -75,18 +95,11 @@ func main(_ *cli.Command, opts *Options, args []string) (rc int, err error) {
 			src.Clear()
 		}
 	}
-	lp, err := loop.New()
-	if err != nil {
-		return 1, err
-	}
-	app := new_app(lp, conf, src, name, opts.Follow)
 	if len(args) > 0 {
 		app.input_path = args[0]
 	}
 	app.set_files(args)
-	app.file_opts.input = in_opts
 	app.open_link_with = opts.OpenLinkWith
-	app.set_start(opts.Line, opts.CursorLine, opts.CursorColumn)
 	if err = app.view.SetWrap(!opts.ChopLongLines); err != nil {
 		return 1, err
 	}
@@ -125,10 +138,10 @@ func main(_ *cli.Command, opts *Options, args []string) (rc int, err error) {
 		}
 		if highlight {
 			highlight = false
-			light := tc.ColorPreference == loop.LIGHT_COLOR_PREFERENCE
-			srd := style_resolver{style: utils.IfElse(light, conf.Pygments_style, conf.Dark_pygments_style), light: light}
-			app.file_opts.highlight = func(f *os.File, path string) (string, error) { return highlighted_text(f, path, srd) }
-			in_opts.highlight = func(f *os.File) (string, error) { return highlighted_text(f, args[0], srd) }
+			// in the colors of the terminal, which it told of before it
+			// replied, see on_color_scheme_change()
+			app.file_opts.highlight = true
+			in_opts.highlight = app.highlighter(app.document, args[0])
 			app.start_reading(input_file, in_opts)
 		}
 		// which waited for the reply, if the input was read before it
@@ -141,6 +154,7 @@ func main(_ *cli.Command, opts *Options, args []string) (rc int, err error) {
 		lp.SetCursorVisible(true)
 		return ""
 	}
+	lp.OnColorSchemeChange = app.on_color_scheme_change
 	lp.OnResize = app.on_resize
 	lp.OnResumeFromStop = app.on_resume
 	lp.OnWakeup = app.on_wakeup

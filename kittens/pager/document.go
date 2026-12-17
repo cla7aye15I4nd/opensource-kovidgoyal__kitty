@@ -4,6 +4,8 @@ package pager
 
 import (
 	"fmt"
+
+	"github.com/kovidgoyal/kitty/tools/tui/loop"
 )
 
 var _ = fmt.Print
@@ -11,7 +13,7 @@ var _ = fmt.Print
 // A document of the pager, with the colors of the selection, see new_document()
 func (self *app) new_document(src *Source, name string) *document {
 	d := new_document(src, name, self.follow_opt)
-	d.view.SetSelection(self.selection_bounds, colors_style(self.conf.Select_fg, self.conf.Select_bg))
+	d.view.SetSelection(self.selection_bounds, self.colors.selection_style)
 	return d
 }
 
@@ -29,6 +31,9 @@ func (self *app) show_document(d *document) error {
 	self.images.reset(self.term)
 	self.virtual_sent = 0
 	self.document = d
+	if d.name != old.name {
+		self.term.write(loop.EscapeCodeToSetWindowTitle(d.name))
+	}
 	d.view.SetCellSize(self.cell_width, self.cell_height)
 	if err := d.view.SetWrap(old.view.Wrap()); err != nil {
 		return err

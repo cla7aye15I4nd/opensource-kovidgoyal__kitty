@@ -2643,14 +2643,14 @@ class Window:
     @ac(
         'mouse',
         """
-        Show clicked command output in a pager like less
+        Show clicked command output in a pager
 
         Requires :ref:`shell_integration` to work
         """,
     )
     def mouse_show_command_output(self) -> None:
         if click_mouse_cmd_output(self.os_window_id, self.tab_id, self.id, False):
-            self.show_cmd_output(CommandOutput.last_visited, 'Clicked command output')
+            self.show_cmd_output(CommandOutput.last_visited)
 
     # }}}
 
@@ -2755,11 +2755,16 @@ class Window:
     def ssh_kitten_cmdline(self) -> list[str]:
         return self.ssh_kitten_cmdline_with_pid()[1]
 
-    def pipe_data(self, text: str, has_wrap_markers: bool = False) -> PipeData:
+    def pipe_data(self, text: str, has_wrap_markers: bool = False, keep_wrap_markers: bool = False) -> PipeData:
+        # keep_wrap_markers: the text keeps its wrap markers, rather than its rows being made lines
         text = text or ''
         if has_wrap_markers:
-            text = text.replace('\r\n', '\n').replace('\r', '\n')
-        lines = text.count('\n')
+            # the rows, which end with a \r, followed by a \n if the row is not continued, or a \n
+            lines = text.count('\n') + text.count('\r') - text.count('\r\n')
+            if not keep_wrap_markers:
+                text = text.replace('\r\n', '\n').replace('\r', '\n')
+        else:
+            lines = text.count('\n')
         input_line_number = lines - (self.screen.lines - 1) - self.screen.scrolled_by
         return {
             'input_line_number': input_line_number,
@@ -3106,88 +3111,122 @@ class Window:
 
     # actions {{{
 
-    @ac('sc', 'Show scrollback in a pager like less')
+    @ac('sc', 'Show scrollback in a pager')
     def show_scrollback(self) -> Optional['Window']:
-        boss = get_boss()
-        # the images of the main screen are in its text only, see as_text()
-        with_images = not self.screen.is_using_alternate_linebuf() and boss.scrollback_pager_shows_images()
-        text = self.as_text(as_ansi=True, add_history=True, add_wrap_markers=True, add_placements=with_images)
-        data = self.pipe_data(text, has_wrap_markers=True)
-        cursor_on_screen = self.screen.scrolled_by < self.screen.lines - self.screen.cursor.y
-        return boss.display_scrollback(self, data['text'], data['input_line_number'], report_cursor=cursor_on_screen, with_images=with_images)
+        return self.show_scrollback_in_pager()
 
-    @ac(
-        'sc',
-        """
-        Search scrollback in a pager like less. If there is selected text, it is automatically searched for.
-        Note that this assumes that pressing the / key triggers search mode in the page configured as the
-        scrollback pager.
-    """,
-    )
-    def search_scrollback(self) -> None:
-        text = self.text_for_selection()
-        w = self.show_scrollback()
-        if w is not None:
+    def show_scrollback_in_pager(self, search_for: str | None = None) -> Optional['Window']:
+        # search_for: the text to search for in the pager, empty to open its search prompt, see search_scrollback()
+        boss = get_boss()
+        pager = boss.scrollback_pager()
+        # the images of the main screen are in its text only, see as_text()
+        with_images = not self.screen.is_using_alternate_linebuf() and 'images' in pager.features
+        with_wrap_markers = 'wrap-markers' in pager.features
+        text = self.as_text(as_ansi=True, add_history=True, add_wrap_markers=True, add_placements=with_images)
+        data = self.pipe_data(text, has_wrap_markers=True, keep_wrap_markers=with_wrap_markers)
+        cursor_on_screen = self.screen.scrolled_by < self.screen.lines - self.screen.cursor.y
+        kitten_args: list[str] = []
+        if search_for is not None and pager.kitten_args_at:
+            # the searches of the pager kitten are of a line, see --pattern
+            search_for = search_for.strip().partition('\n')[0].rstrip()
+            kitten_args.append(f'--pattern={search_for}' if search_for else '--start-in=search')
+        w = boss.display_scrollback(
+            self,
+            data['text'],
+            data['input_line_number'],
+            report_cursor=cursor_on_screen,
+            with_images=with_images,
+            with_wrap_markers=with_wrap_markers,
+            pager=pager,
+            kitten_args=kitten_args,
+        )
+        if w is not None and search_for is not None and not pager.kitten_args_at:
+            # other pagers are assumed to search with the / key, as less does
             w.send_key('/')
-            if text:
-                btext = text.encode()
+            if search_for:
+                btext = search_for.encode()
                 sanitized = replace_c0_codes_except_nl_space_tab(btext)
                 if not w.screen.in_bracketed_paste_mode:
                     sanitized = sanitized.replace(b'\n', b'\x1bE')
                 w.screen.paste_bytes(sanitized)
                 w.send_key('enter')
-
-    def show_cmd_output(self, which: CommandOutput, title: str = 'Command output', as_ansi: bool = True, add_wrap_markers: bool = True) -> None:
-        boss = get_boss()
-        with_images = as_ansi and not self.screen.is_using_alternate_linebuf() and boss.scrollback_pager_shows_images()
-        text = self.cmd_output(which, as_ansi=as_ansi, add_wrap_markers=add_wrap_markers, add_placements=with_images)
-        text = text.replace('\r\n', '\n').replace('\r', '\n')
-        boss.display_scrollback(self, text, title=title, report_cursor=False, with_images=with_images)
+        return w
 
     @ac(
         'sc',
         """
-        Show output from the first shell command on screen in a pager like less
+        Search scrollback in a pager. If there is selected text, it is automatically searched for.
+        Note that this assumes that pressing the / key triggers search mode in the pager configured as the
+        scrollback pager, if it is not the pager kitten.
+    """,
+    )
+    def search_scrollback(self) -> None:
+        self.show_scrollback_in_pager(search_for=self.text_for_selection())
+
+    def cmd_output_title(self, which: CommandOutput) -> str:
+        # The command of the output followed by (output), if it is known,
+        # which it is for the output of the last command run only, as the
+        # shell integration tells, see cmd_output_marking()
+        cmdline = ''
+        if self.last_cmd_cmdline and self.screen.cmd_output_is_latest(which):
+            cmdline = sanitize_title(self.last_cmd_cmdline.replace('\\\n', ' ')).strip()
+        return _('{} (output)').format(cmdline or self.title)
+
+    def show_cmd_output(self, which: CommandOutput, as_ansi: bool = True, add_wrap_markers: bool = True) -> None:
+        boss = get_boss()
+        pager = boss.scrollback_pager()
+        with_images = as_ansi and not self.screen.is_using_alternate_linebuf() and 'images' in pager.features
+        with_wrap_markers = add_wrap_markers and 'wrap-markers' in pager.features
+        text = self.cmd_output(which, as_ansi=as_ansi, add_wrap_markers=add_wrap_markers, add_placements=with_images)
+        if not with_wrap_markers:
+            text = text.replace('\r\n', '\n').replace('\r', '\n')
+        title = self.cmd_output_title(which)
+        boss.display_scrollback(self, text, title=title, report_cursor=False, with_images=with_images, with_wrap_markers=with_wrap_markers, pager=pager)
+
+    @ac(
+        'sc',
+        """
+        Show output from the first shell command on screen in a pager
 
         Requires :ref:`shell_integration` to work
         """,
     )
     def show_first_command_output_on_screen(self) -> None:
-        self.show_cmd_output(CommandOutput.first_on_screen, 'First command output on screen')
+        self.show_cmd_output(CommandOutput.first_on_screen)
 
     @ac(
         'sc',
         """
-        Show output from the last shell command in a pager like less
+        Show output from the last shell command in a pager
 
         Requires :ref:`shell_integration` to work
         """,
     )
     def show_last_command_output(self) -> None:
-        self.show_cmd_output(CommandOutput.last_run, 'Last command output')
+        self.show_cmd_output(CommandOutput.last_run)
 
     @ac(
         'sc',
         """
         Show the first command output below the last scrolled position via scroll_to_prompt
-        or the last mouse clicked command output in a pager like less
+        or the last mouse clicked command output in a pager
 
         Requires :ref:`shell_integration` to work
         """,
     )
     def show_last_visited_command_output(self) -> None:
-        self.show_cmd_output(CommandOutput.last_visited, 'Last visited command output')
+        self.show_cmd_output(CommandOutput.last_visited)
 
     @ac(
         'sc',
         """
-        Show the last non-empty output from a shell command in a pager like less
+        Show the last non-empty output from a shell command in a pager
 
         Requires :ref:`shell_integration` to work
         """,
     )
     def show_last_non_empty_command_output(self) -> None:
-        self.show_cmd_output(CommandOutput.last_non_empty, 'Last non-empty command output')
+        self.show_cmd_output(CommandOutput.last_non_empty)
 
     @ac(
         'cp',

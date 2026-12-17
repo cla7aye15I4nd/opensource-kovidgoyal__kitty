@@ -9,6 +9,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -17,7 +18,6 @@ import (
 	"github.com/kovidgoyal/kitty/tools/tui/graphics"
 	"github.com/kovidgoyal/kitty/tools/tui/loop"
 	"github.com/kovidgoyal/kitty/tools/utils"
-	"github.com/kovidgoyal/kitty/tools/wcswidth"
 )
 
 var _ = fmt.Print
@@ -122,6 +122,10 @@ type app struct {
 	// The cell of the cursor of the screen the input came from, where
 	// selecting with the keyboard starts, the line counting from zero, -1 for none
 	cursor_line, cursor_column int
+	// When the input has wrap markers, the start line and the line of the
+	// cursor are rows of the input, found by this as it is read, nil once
+	// they are lines, see set_start_rows()
+	start_rows *row_locator
 	// Whether to start cursor mode once rows are shown, see --start-in
 	start_cursor bool
 	// The keys of the commands to run once the input was read, see start.go
@@ -148,6 +152,12 @@ type app struct {
 	// The key that shows the help, or closes it, with what it does, shown at
 	// the right of the status line, empty if none, see status_hint()
 	hint string
+	// The colors, for the colors of the terminal, shared with the pager
+	// showing the help, see colors.go
+	colors *pager_colors
+	// Whether the colors of the terminal are light, which it tells of, see
+	// on_color_scheme_change(), read by the goroutines highlighting text
+	light atomic.Bool
 }
 
 // The text shown, which is read by another goroutine, and the state of
@@ -161,6 +171,13 @@ type document struct {
 	input_done, input_changed atomic.Bool
 	// The error reading the input, if there is one
 	input_error atomic.Pointer[error]
+	// The text of the input before it was highlighted, if it was, to
+	// highlight it again when the colors of the terminal change, the error
+	// doing so, if any, and what makes highlighting it again wait for that
+	// done before, see highlight.go
+	highlighted     atomic.Pointer[highlighted_input]
+	highlight_error atomic.Pointer[error]
+	highlight_lock  sync.Mutex
 	// The path of the file the input is read from, empty for STDIN, how it
 	// is read, and the offset in it where reading stopped, -1 if it did not,
 	// or it is not a regular file, see follow.go
@@ -193,7 +210,10 @@ func new_document(src *Source, name string, follow bool) *document {
 func new_app(lp *loop.Loop, conf *Config, src *Source, name string, follow bool) *app {
 	ans := &app{document: new_document(src, name, follow), lp: lp, conf: conf, term: loop_terminal{lp}, timers: lp, cursor_line: -1, follow_opt: follow}
 	ans.mouse = config.MouseShortcutTracker{Actions: conf.MouseShortcuts, Dispatch: ans.dispatch_mouse_action, Timers: lp}
-	ans.view.SetSelection(ans.selection_bounds, colors_style(conf.Select_fg, conf.Select_bg))
+	// the colors of the terminal are taken to be dark until it tells
+	colors := colors_for(conf, false)
+	ans.colors = &colors
+	ans.view.SetSelection(ans.selection_bounds, ans.colors.selection_style)
 	ans.hint = status_hint(conf, "help", "help")
 	return ans
 }
@@ -238,18 +258,51 @@ func (self *app) set_start(line, cursor_line, cursor_column int) {
 	}
 }
 
+// The start line and the line of the cursor of set_start() are rows of the
+// input, which has wrap markers, counting from one, see row_locator. Returns
+// the locator of the rows, to give to read_input(), nil if there is no start
+// line.
+func (self *app) set_start_rows() *row_locator {
+	if self.start_line < 0 {
+		return nil
+	}
+	rows := []int{self.start_line}
+	if self.cursor_line > -1 {
+		rows = append(rows, self.cursor_line)
+	}
+	self.start_rows = new_row_locator(rows...)
+	return self.start_rows
+}
+
 // Go to the line to show first, if the input has it, see set_start()
 func (self *app) apply_start_line() error {
 	if self.start_line < 0 {
 		return nil
 	}
+	line, skip := self.start_line, 0
+	if self.start_rows != nil {
+		start, ok := self.start_rows.position(self.start_line)
+		cursor, cok := start, true
+		if self.cursor_line > -1 {
+			cursor, cok = self.start_rows.position(self.cursor_line)
+		}
+		if !ok || !cok {
+			return nil
+		}
+		line, skip = start.line, start.row
+		if self.cursor_line > -1 {
+			// the rows of the line before that of the cursor are as wide as
+			// the window, which is that of the screen the input came from
+			self.cursor_line, self.cursor_column = cursor.line, cursor.row*int(self.view.columns)+self.cursor_column
+		}
+		self.start_line, self.start_rows = line, nil
+	}
 	_, _, num_lines := self.src.State()
-	if num_lines <= self.start_line+int(self.view.height) && !self.input_done.Load() {
+	if num_lines <= line+int(self.view.height) && !self.input_done.Load() {
 		return nil
 	}
-	line := self.start_line
 	self.start_line = -1
-	return self.view.ScrollToLine(line)
+	return self.view.ScrollToRow(line, skip)
 }
 
 // Called by the goroutine reading the input of the document when the input
@@ -279,6 +332,8 @@ func (self *app) input_finished(d *document, err error) {
 		d.input_error.Store(&err)
 	}
 	d.input_done.Store(true)
+	// the colors of the terminal could have changed while it was highlighted
+	self.rehighlight(d)
 	self.tell_of_input_change()
 }
 
@@ -415,7 +470,12 @@ func (self *app) draw_later(wait time.Duration) error {
 // before the view is changed by the user, as when the view follows the input,
 // changes to it scroll the view to the end, if it was there when drawn.
 func (self *app) apply_input_changes() error {
-	if self.input_changed.Swap(false) {
+	if e := self.highlight_error.Swap(nil); e != nil {
+		self.message = (*e).Error()
+	}
+	// the generation is checked as well, as the input can be restyled
+	// before it is told that it changed, see rehighlight()
+	if generation, _, _ := self.src.State(); self.input_changed.Swap(false) || generation != self.view.generation {
 		if generation, _, _ := self.src.State(); generation != self.view.generation {
 			// the images of the input replaced, see images.go
 			self.images.reset(self.term)
@@ -427,7 +487,7 @@ func (self *app) apply_input_changes() error {
 			}
 			return self.apply_start_line()
 		}
-		if generation, _, _ := self.src.State(); generation != self.view.generation {
+		if generation, _, _ := self.src.State(); generation != self.view.generation && !self.src.SameLines(self.view.generation) {
 			// the lines of the selection, labels and marks are of the input replaced
 			self.clear_selection()
 			self.visual, self.hints = nil, nil
@@ -851,58 +911,6 @@ func (self *app) on_wheel(ev *loop.MouseEvent) error {
 	return self.draw()
 }
 
-// The text of the status line, padded to the width of the window
-func (self *app) status_line(pos string) string {
-	switch {
-	case self.prompt != nil:
-		return self.padded_status(self.prompt_text())
-	case self.key_reader != nil:
-		return self.padded_status(self.key_reader.prompt)
-	}
-	status := self.name + "  " + pos
-	if fs := self.file_status(); fs != "" {
-		status += "  " + fs
-	}
-	if self.visual != nil {
-		status += utils.IfElse(self.visual.selecting == no_selection, "  -- CURSOR --", utils.IfElse(self.visual.selecting == select_block, "  -- VISUAL BLOCK --", "  -- VISUAL --"))
-	}
-	if ss := self.search_status(); ss != "" {
-		status += "  " + ss
-	}
-	if self.filter != nil {
-		status += "  &" + self.filter.pattern
-	}
-	if self.message != "" {
-		status += "  " + self.message
-	}
-	if e := self.input_error.Load(); e != nil {
-		status += "  " + (*e).Error()
-	} else if self.following {
-		status += "  Waiting for data, ctrl+c to stop"
-	} else if !self.input_done.Load() {
-		status += "  (loading)"
-	}
-	if self.count > 0 {
-		status += "  " + strconv.Itoa(self.count)
-	}
-	// the hint, at the right, if there is room for it
-	if self.hint != "" {
-		if room := int(self.columns) - wcswidth.Stringwidth(status) - wcswidth.Stringwidth(self.hint) - 1; room >= 2 {
-			status += strings.Repeat(" ", room) + self.hint + " "
-		}
-	}
-	return self.padded_status(status)
-}
-
-// The text padded, or truncated, to the width of the window
-func (self *app) padded_status(status string) string {
-	status = wcswidth.TruncateToVisualLength(status, int(self.columns))
-	if w := uint(wcswidth.Stringwidth(status)); w < self.columns {
-		status += strings.Repeat(" ", int(self.columns-w))
-	}
-	return status
-}
-
 // Draw the rows of the view that changed, and the status line below them
 func (self *app) draw() (err error) {
 	if self.help != nil {
@@ -973,5 +981,5 @@ func (self *app) draw() (err error) {
 func (self *app) paint_status(frame Frame) {
 	self.was_at_end = frame.AtEnd
 	self.last_draw = time.Now()
-	self.term.draw(0, len(self.painted), "\x1b[7m"+self.status_line(frame.Status)+"\x1b[m")
+	self.term.draw(0, len(self.painted), self.status_line(frame.Status))
 }
