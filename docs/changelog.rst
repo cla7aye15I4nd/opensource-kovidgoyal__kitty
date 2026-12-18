@@ -166,10 +166,8 @@ Detailed list of changes
   default :opt:`scrollback_pager`, for showing the output of commands, searching
   the scrollback and showing the :code:`--help` of kitty and the kittens, except
   inside :program:`tmux`, where the help is printed. It shows the images in the
-  scrollback and re-wraps its lines when resized. It has a scrollbar that looks
-  and behaves like that of kitty windows, controlled by the scrollbar options in
-  :file:`kitty.conf`, see :opt:`kitten-pager.scrollbar`. Other pagers can use these
-  features with :code:`KITTY_PAGER_FEATURES`, see :ref:`scrollback_pager_features`
+  scrollback and re-wraps its lines when resized and has a scrollbar, with
+  search marks.
 
 - A new :doc:`choose-app kitten </kittens/choose-app>` to choose the
   application used to open files and URLs from a grid of icons, with a
@@ -410,6 +408,10 @@ Detailed list of changes
 - Text sizing protocol: Fix text at a fractional scale not filling its cells
   exactly, leaving gaps or clipping the last character, depending on the font
   and its size (:iss:`11129`)
+
+- Desktop notifications protocol: Allow specifying the icon of the application
+  sending the notification separately from the notification icon, with the new
+  ``N`` key and the :option:`kitten notify --app-icon` option (:iss:`11132`)
 
 
 0.51.1 [2026-11-23]

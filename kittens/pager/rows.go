@@ -88,6 +88,9 @@ type row_counter struct {
 
 	// The last line whose row was looked up, see line_row()
 	cached_line, cached_row int
+
+	// Called by the goroutine counting before it counts, in tests
+	before_counting func()
 }
 
 // A counter of the rows, nil if the source is no longer of the generation
@@ -195,6 +198,9 @@ func (self *row_counter) catch_up(size int64, done func()) bool {
 		self.running = true
 		self.lock.Unlock()
 		go func() {
+			if self.before_counting != nil {
+				self.before_counting()
+			}
 			self.count(size)
 			self.lock.Lock()
 			self.running = false
@@ -415,8 +421,8 @@ func (self *View) ScrollToCountedRow(row int) (bool, error) {
 	return true, self.ScrollToRow(line, skip)
 }
 
-// Show the row at the percentage of the rows of the input first, or of its
-// lines, if the rows down to it are not counted yet
+// Show the row at the percentage of the rows of the input at the jump target,
+// see jump_target, or of its lines, if the rows down to it are not counted yet
 func (self *View) ScrollToPercent(percent int) error {
 	percent = max(0, min(percent, 100))
 	c, size, err := self.counted_rows()
@@ -424,9 +430,55 @@ func (self *View) ScrollToPercent(percent int) error {
 		return err
 	}
 	if c != nil {
-		if ok, err := self.ScrollToCountedRow(c.total(size) * percent / 100); ok || err != nil {
+		line, skip, ok, err := c.find(c.total(size) * percent / 100)
+		if err != nil {
 			return err
 		}
+		if ok {
+			return self.JumpToRow(line, skip)
+		}
 	}
-	return self.ScrollToLine(self.NumLines() * percent / 100)
+	return self.JumpToLine(self.NumLines() * percent / 100)
+}
+
+// Estimates the rows lines start in from the rows kept for some lines,
+// interpolating between them, and between the last of them and the end of
+// the input, of num_lines lines and total rows, for lines given in
+// ascending order, see row_counter.with_marks()
+type row_estimator struct {
+	marks           []row_mark
+	idx             int
+	num_lines, rows int
+}
+
+// The estimated row of the line, which is not before the line of the
+// previous call
+func (self *row_estimator) row(line int) float64 {
+	for self.idx+1 < len(self.marks) && self.marks[self.idx+1].line <= line {
+		self.idx++
+	}
+	var from, to row_mark
+	switch {
+	case len(self.marks) == 0 || self.marks[0].line > line:
+		to = row_mark{line: self.num_lines, row: self.rows}
+		if len(self.marks) > 0 {
+			to = self.marks[0]
+		}
+	case self.idx+1 < len(self.marks):
+		from, to = self.marks[self.idx], self.marks[self.idx+1]
+	default:
+		from, to = self.marks[self.idx], row_mark{line: self.num_lines, row: self.rows}
+	}
+	if to.line <= from.line || line <= from.line {
+		return float64(from.row)
+	}
+	return float64(from.row) + float64(line-from.line)*float64(to.row-from.row)/float64(to.line-from.line)
+}
+
+// Call f with an estimator of the rows of lines, for the input of num_lines
+// lines and total rows, with the rows kept so far, which do not change until f returns
+func (self *row_counter) with_marks(num_lines, total int, f func(e *row_estimator)) {
+	self.lock.Lock()
+	defer self.lock.Unlock()
+	f(&row_estimator{marks: self.marks, num_lines: num_lines, rows: max(total, self.rows)})
 }
