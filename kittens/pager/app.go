@@ -99,6 +99,9 @@ type app struct {
 	frame Frame
 	// The scrollbar, see scrollbar.go
 	scrollbar scrollbar_state
+	// The hyperlink the mouse is over and the pointer shape shown, see hover.go
+	hover   hover_state
+	pointer pointer_state
 	// The text selected
 	selection tui.MouseSelection
 	// The block of the selection, if it is a block, see select_block
@@ -160,6 +163,10 @@ type app struct {
 	// Whether the colors of the terminal are light, which it tells of, see
 	// on_color_scheme_change(), read by the goroutines highlighting text
 	light atomic.Bool
+	// Whether the colors of the terminal are known, as it replied to the
+	// queries sent at the start, so that text is highlighted in them, see
+	// highlight_input()
+	colors_known atomic.Bool
 }
 
 // The text shown, which is read by another goroutine, and the state of
@@ -212,6 +219,7 @@ func new_document(src *Source, name string, follow bool) *document {
 func new_app(lp *loop.Loop, conf *Config, src *Source, name string, follow bool) *app {
 	ans := &app{document: new_document(src, name, follow), lp: lp, conf: conf, term: loop_terminal{lp}, timers: lp, cursor_line: -1, follow_opt: follow}
 	ans.mouse = config.MouseShortcutTracker{Actions: conf.MouseShortcuts, Dispatch: ans.dispatch_mouse_action, Timers: lp}
+	ans.hover.x, ans.hover.y = -1, -1
 	// the colors of the terminal are taken to be dark until it tells
 	colors := colors_for(conf, false)
 	ans.colors = &colors
@@ -250,9 +258,23 @@ func key_label(key string) string {
 // Start reading the input of the document shown, see read_input()
 func (self *app) start_reading(f *os.File, opts input_options) {
 	d := self.document
+	if h := opts.highlight; h != nil && h.syntax == "" {
+		// the language of a pipe or other stream, which has no name to
+		// detect it from, is detected only if it is given
+		if st, err := f.Stat(); err != nil || !st.Mode().IsRegular() {
+			opts.highlight = nil
+		}
+	}
 	d.input_opts = opts
 	opts.stopped = func(offset int64) { d.input_offset.Store(offset) }
-	go func() { self.input_finished(d, read_input(f, d.src, opts, func() { self.on_input_changed(d) })) }()
+	go func() {
+		err := read_input(f, d.src, opts, func() { self.on_input_changed(d) })
+		self.input_finished(d, err)
+		if err == nil && opts.highlight != nil {
+			// the text is shown as it is until it is highlighted
+			self.highlight_input(d, *opts.highlight)
+		}
+	}()
 }
 
 // Show the line, counting from one, first, as soon as the input has the
@@ -342,9 +364,10 @@ func (self *app) input_finished(d *document, err error) {
 		d.input_error.Store(&err)
 	}
 	d.input_done.Store(true)
-	// the colors of the terminal could have changed while it was highlighted
-	self.rehighlight(d)
 	self.tell_of_input_change()
+	// the colors of the terminal could have changed while it was followed,
+	// see resume_reading()
+	self.rehighlight(d)
 }
 
 // Show the input for the new size of the window
@@ -418,6 +441,7 @@ func (self *app) scrollbars_lost() {
 			a.scrollbar.reset()
 			a.scrollbar_pointer(0, false)
 			a.scrollbar.hovering, a.scrollbar.dragging = false, false
+			a.forget_hover()
 		}
 	}
 }
@@ -965,11 +989,13 @@ func (self *app) draw() (err error) {
 				return err
 			}
 		}
+		self.sync_hover()
 		if frame, err = self.render(); err != nil {
 			return err
 		}
 	}
 	self.frame = frame
+	self.frame_shown()
 	self.term.start_update()
 	defer self.term.end_update()
 	if self.clear_pending {
