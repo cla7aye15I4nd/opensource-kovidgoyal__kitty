@@ -154,30 +154,61 @@ func TestScrollbarColors(t *testing.T) {
 	if c.resolve(fg, true) != (style.RGBA{}) || c.resolve(sel, false).Red != 0xdd {
 		t.Fatal("colors before the terminal replied")
 	}
-	if c.on_reply([]byte("11;rgb:ffff/ffff/ffff")) || !c.on_reply([]byte("10;rgb:ffff/0000/0000")) || !c.on_reply([]byte("17;?")) {
+	reply := func(payload string) (handled, last bool) { return c.on_reply([]byte(payload)) }
+	handled := func(payload string) bool { h, _ := reply(payload); return h }
+	if handled("12;rgb:ffff/ffff/ffff") || !handled("10;rgb:ffff/0000/0000") || !handled("17;?") {
 		t.Fatal("replies not recognized")
+	}
+	if !handled("11;rgb:0000/0000/ffff") || !handled("19;rgb:0000/ffff/0000") {
+		t.Fatal("replies of the background and selection foreground not recognized")
+	}
+	if fg, bg := c.default_colors(true); fg != (style.RGBA{Red: 0xff}) || bg != (style.RGBA{Blue: 0xff}) || c.selection_foreground != (style.RGBA{Green: 0xff}) {
+		t.Fatalf("the colors of the terminal: %v %v %v", fg, bg, c.selection_foreground)
 	}
 	if c.resolve(fg, true) != (style.RGBA{Red: 0xff}) || c.resolve(sel, true) != (style.RGBA{Red: 0xff}) {
 		t.Fatal("the foreground is not used for colors the terminal has")
 	}
-	c.on_reply([]byte("17;rgb:00/80/00"))
+	reply("17;rgb:00/80/00")
 	if c.resolve(sel, true) != (style.RGBA{Green: 0x80}) {
 		t.Fatalf("selection background: %v", c.resolve(sel, true))
 	}
-	// the colors of the palette that are special in indexed images
-	if q := query_terminal_colors(); !strings.HasSuffix(q, "\x1b]4;248;?;249;?;250;?;251;?;252;?;253;?;254;?;255;?\x1b\\") {
+	// the 16 colors of themes and those of the palette that are special in indexed images
+	if q := query_terminal_colors(); !strings.HasSuffix(q, "\x1b]4;0;?;1;?;2;?;3;?;4;?;5;?;6;?;7;?;8;?;9;?;10;?;11;?;12;?;13;?;14;?;15;?;248;?;249;?;250;?;251;?;252;?;253;?;254;?;255;?\x1b\\") {
 		t.Fatalf("query of the palette: %q", q)
 	}
 	if c.palette_color(255) != (style.RGBA{Red: 0xee, Green: 0xee, Blue: 0xee}) {
 		t.Fatalf("palette color before the terminal replied: %v", c.palette_color(255))
 	}
-	if c.on_reply([]byte("4;247;rgb:ff/00/00")) || !c.on_reply([]byte("4;255;rgb:12/34/56")) {
-		t.Fatal("palette replies not recognized")
+	// the kitty specific colors, queried before the palette, whose last reply ends the replies
+	if q := query_terminal_colors(); !strings.Contains(q, "\x1b]21;url_color=?;scrollbar_handle_color=?;scrollbar_track_color=?;active_tab_foreground=?;active_tab_background=?;inactive_tab_foreground=?;inactive_tab_background=?\x1b\\\x1b]4;") {
+		t.Fatalf("query of the kitty specific colors: %q", q)
+	}
+	if h, last := reply("21;url_color=rgb:12/34/56;scrollbar_handle_color=;unknown=eHg;scrollbar_track_color=nonsense"); !h || last {
+		t.Fatal("the reply of the kitty specific colors not recognized")
+	}
+	if u, ok := c.kitty_color(kitty_url_color); !ok || u != (style.RGBA{Red: 0x12, Green: 0x34, Blue: 0x56}) {
+		t.Fatalf("url_color: %v %v", u, ok)
+	}
+	if _, ok := c.kitty_color(kitty_scrollbar_handle_color); ok {
+		t.Fatal("an undefined scrollbar_handle_color is used")
+	}
+	if _, ok := c.kitty_color(kitty_scrollbar_track_color); ok {
+		t.Fatal("an invalid scrollbar_track_color is used")
+	}
+	// the reply for the last color queried is the last
+	if h, last := reply("4;3;rgb:ff/00/00"); !h || last || c.palette_color(3) != (style.RGBA{Red: 0xff}) {
+		t.Fatal("palette reply not recognized")
+	}
+	if h, last := reply("4;255;rgb:12/34/56"); !h || !last {
+		t.Fatal("the last palette reply not recognized")
+	}
+	if handled("4;256;rgb:12/34/56") {
+		t.Fatal("a reply for a color not in the palette")
 	}
 	if c.palette_color(255) != (style.RGBA{Red: 0x12, Green: 0x34, Blue: 0x56}) {
 		t.Fatalf("palette color from the reply: %v", c.palette_color(255))
 	}
-	if !c.on_reply([]byte("4;255;?")) || c.palette_color(255) != (style.RGBA{Red: 0xee, Green: 0xee, Blue: 0xee}) {
+	if !handled("4;255;?") || c.palette_color(255) != (style.RGBA{Red: 0xee, Green: 0xee, Blue: 0xee}) {
 		t.Fatalf("palette color the terminal does not have: %v", c.palette_color(255))
 	}
 }

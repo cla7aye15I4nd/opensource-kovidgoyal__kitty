@@ -45,8 +45,13 @@ func placed_marks(t *testing.T, a *app, term *sim_terminal, id uint32) (ans []in
 		var p uint32
 		fmt.Sscan(k[1], &p)
 		x, y, _ := scrollbar_image_at(term, id, p)
-		slot := (y - g.track_top) / mh
-		if x != g.left || y != g.track_top+slot*mh || (id == a.scrollbar.ids[sb_match] && p != uint32(slot+1)) {
+		slot, top := (y-g.track_top)/mh, g.track_top+(y-g.track_top)/mh*mh
+		if id == a.scrollbar.ids[sb_current_match] {
+			// centered on its slot, see current_mark_top()
+			slot = (y - g.track_top + mh/2) / mh
+			top = current_mark_top(g, slot, mh)
+		}
+		if x != g.left || y != top || (id == a.scrollbar.ids[sb_match] && p != uint32(slot+1)) {
 			t.Fatalf("the mark %d of %d is at %d,%d", p, id, x, y)
 		}
 		ans = append(ans, slot)
@@ -118,15 +123,62 @@ func TestAppScrollbarSearchMarks(t *testing.T) {
 	if term.transmissions != transmissions+1 {
 		t.Fatalf("the mark of the current match transmitted %d images", term.transmissions-transmissions)
 	}
+	// the marks are above the handle, the current one above the others, and
+	// a pixel less high than a slot, so that those of adjacent slots are apart
+	z := func(id uint32, p int) (ans int) {
+		t.Helper()
+		k := [2]string{fmt.Sprint(id), fmt.Sprint(p)}
+		if _, ok := term.images[k]; !ok {
+			t.Fatalf("image %v is not placed", k)
+		}
+		fmt.Sscanf(term.images[k].cmd[strings.Index(term.images[k].cmd, "z="):], "z=%d", &ans)
+		return
+	}
+	if h, m, c := z(sb.ids[sb_handle], 1), z(sb.ids[sb_match], want[0]+1), z(sb.ids[sb_current_match], 1); !(h < m && m < c) {
+		t.Fatalf("the z-index of the handle: %d, of the marks: %d, of the current mark: %d", h, m, c)
+	}
+	if im := sb.images[sb.ids[sb_match]]; im.height != search_mark_height(sb_ch)-1 {
+		t.Fatalf("the image of the marks is %d pixels high", im.height)
+	}
+	// the handle in the color of kitty.conf, unless the pager has one, and the
+	// track, of a color of the palette, in that of the terminal
+	if im := sb.images[sb.ids[sb_handle]]; im.color != sb.colors.resolve(sb.opts.handle_color, false) {
+		t.Fatalf("the color of the handle of kitty.conf: %v", im.color)
+	}
+	// that kitty reported, which can be other than that of kitty.conf
+	if err := a.on_escape_code(loop.OSC, []byte("21;scrollbar_handle_color=rgb:00/00/ff")); err != nil {
+		t.Fatal(err)
+	}
+	if im := sb.images[sb.ids[sb_handle]]; im.color != (style.RGBA{Blue: 0xff}) {
+		t.Fatalf("the color of the handle kitty reported: %v", im.color)
+	}
+	a.colors.scrollbar_handle = style.AutoColorOrIndex{ColorOrIndex: style.ColorOrIndex{Color: style.RGBA{Red: 0xff}}}
+	a.colors.scrollbar_track = style.AutoColorOrIndex{ColorOrIndex: style.ColorOrIndex{IsIndex: true, Index: 2}}
+	track_opacity := sb.opts.track_opacity
+	sb.opts.track_opacity = 0.5
+	draw()
+	if im := sb.images[sb.ids[sb_handle]]; im.color != (style.RGBA{Red: 0xff}) {
+		t.Fatalf("the color of the handle of the pager: %v", im.color)
+	}
+	if im := sb.images[sb.ids[sb_track_top]]; im.color != sb.colors.palette_color(2) {
+		t.Fatalf("the color of the track of the pager: %v", im.color)
+	}
+	a.colors.scrollbar_handle.IsAuto, a.colors.scrollbar_track.IsAuto = true, true
+	sb.colors.has_kitty_colors[kitty_scrollbar_handle_color] = false
+	sb.opts.track_opacity = track_opacity
+	draw()
 	// the colors of the palette of the terminal are drawn by it, except the special ones
 	g, _, _ := a.scrollbar_geometry(&a.frame, false, false)
-	a.colors.search_bg = style.ColorOrIndex{IsIndex: true, Index: 3}
-	draw()
+	mark_color := func(index uint8) {
+		a.conf.Dark_search_bg = style.AutoColorOrIndex{ColorOrIndex: style.ColorOrIndex{IsIndex: true, Index: index}}
+		a.update_colors()
+		draw()
+	}
+	mark_color(3)
 	if im, want := term.image(sb.ids[sb_match]), fmt.Sprintf("f=16,s=%d,v=2 %v", g.width, slices.Repeat([]byte{3, 255}, 2*g.width)); im != want {
 		t.Fatalf("the image of the marks of a color of the palette: %s", im)
 	}
-	a.colors.search_bg = style.ColorOrIndex{IsIndex: true, Index: 255}
-	draw()
+	mark_color(255)
 	if im := term.image(sb.ids[sb_match]); !strings.HasPrefix(im, fmt.Sprintf("f=,s=%d,v=2 [238 238 238 255 ", g.width)) {
 		t.Fatalf("the image of the marks of a special color of the palette: %s", im)
 	}

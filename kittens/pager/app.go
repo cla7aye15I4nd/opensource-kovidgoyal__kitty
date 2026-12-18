@@ -49,6 +49,11 @@ type app struct {
 	// When the last draw was, and whether a draw was put off until later
 	last_draw          time.Time
 	draw_later_pending bool
+	// The spinner next to the name of the document in the status line while
+	// its input is still read, and whether a timer to animate it is
+	// waiting, see streaming.go
+	spinner         *tui.Spinner
+	spinner_pending bool
 	// The parts of a row and a column the wheel scrolled by, that are not
 	// scrolled yet, when the terminal does not support smooth scrolling
 	wheel_pending, wheel_pending_x float64
@@ -99,6 +104,9 @@ type app struct {
 	frame Frame
 	// The scrollbar, see scrollbar.go
 	scrollbar scrollbar_state
+	// Read the options of kitty.conf for the scrollbar and hyperlinks, nil
+	// if they are not read again when the window is focused, see kitty_conf.go
+	read_kitty_options func() kitty_options
 	// The hyperlink the mouse is over and the pointer shape shown, see hover.go
 	hover   hover_state
 	pointer pointer_state
@@ -157,6 +165,8 @@ type app struct {
 	// The key that shows the help, or closes it, with what it does, shown at
 	// the right of the status line, empty if none, see status_hint()
 	hint string
+	// The style of the segments of the status line, see status_style
+	status_style status_style
 	// The colors, for the colors of the terminal, shared with the pager
 	// showing the help, see colors.go
 	colors *pager_colors
@@ -217,13 +227,13 @@ func new_document(src *Source, name string, follow bool) *document {
 
 // A pager showing the input, which is read by another goroutine
 func new_app(lp *loop.Loop, conf *Config, src *Source, name string, follow bool) *app {
-	ans := &app{document: new_document(src, name, follow), lp: lp, conf: conf, term: loop_terminal{lp}, timers: lp, cursor_line: -1, follow_opt: follow}
+	ans := &app{document: new_document(src, name, follow), lp: lp, conf: conf, term: loop_terminal{lp}, timers: lp, cursor_line: -1, follow_opt: follow, spinner: tui.NewSpinner("dots")}
 	ans.mouse = config.MouseShortcutTracker{Actions: conf.MouseShortcuts, Dispatch: ans.dispatch_mouse_action, Timers: lp}
 	ans.hover.x, ans.hover.y = -1, -1
 	// the colors of the terminal are taken to be dark until it tells
-	colors := colors_for(conf, false)
-	ans.colors = &colors
 	ans.scrollbar.colors = &terminal_colors{}
+	colors := ans.colors_for(false)
+	ans.colors = &colors
 	// the images of the scrollbar do not have the ids of those of the input shown
 	ans.scrollbar.in_use = func(ids ...uint32) bool { return ans.src.ImageIdsUsed(ids...) }
 	// the rows of the input are counted by a goroutine, which wakes up the
@@ -231,6 +241,8 @@ func new_app(lp *loop.Loop, conf *Config, src *Source, name string, follow bool)
 	ans.view.rows_counted = func() { lp.WakeupMainThread() }
 	ans.view.SetSelection(ans.selection_bounds, ans.colors.selection_style)
 	ans.hint = status_hint(conf, "help", "help")
+	// it is checked when the config is loaded, see load_config()
+	ans.status_style, _ = status_style_for(conf)
 	// it is checked when the config is loaded, see load_config()
 	ans.view.jump_target, _ = parse_jump_target(conf.Jump_target)
 	return ans
@@ -463,8 +475,9 @@ func (self *app) on_escape_code(etype loop.EscapeCodeType, payload []byte) error
 	if etype != loop.OSC {
 		return nil
 	}
-	if self.scrollbar.colors.on_reply(payload) {
-		if self.scrollbar.opts == nil {
+	if handled, last := self.scrollbar.colors.on_reply(payload); handled {
+		// the colors derived from them are updated once they all are known
+		if !(last && self.update_colors()) && self.scrollbar.opts == nil {
 			return nil
 		}
 		return self.draw()
@@ -1014,7 +1027,9 @@ func (self *app) draw() (err error) {
 	}
 	self.paint(frame.Rows)
 	self.paint_hints()
-	self.paint_status(frame)
+	if err = self.paint_status(frame); err != nil {
+		return err
+	}
 	if sm.supported && !sm.defined {
 		self.define_region(false)
 	}
@@ -1036,8 +1051,9 @@ func (self *app) draw() (err error) {
 }
 
 // Draw the status line, below the rows
-func (self *app) paint_status(frame Frame) {
+func (self *app) paint_status(frame Frame) error {
 	self.was_at_end = frame.AtEnd
 	self.last_draw = time.Now()
 	self.term.draw(0, len(self.painted), self.status_line(frame.Status))
+	return self.animate_spinner()
 }

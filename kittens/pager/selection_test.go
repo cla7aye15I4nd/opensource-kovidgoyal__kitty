@@ -44,6 +44,14 @@ func mouse(etype loop.MouseEventType, x, y int) *loop.MouseEvent {
 	return &loop.MouseEvent{Event_type: etype, Buttons: loop.LEFT_MOUSE_BUTTON, Cell: struct{ X, Y int }{x, y}, Pixel: struct{ X, Y int }{x * 10, y*20 + 1}}
 }
 
+// The background a cell is shown with, its foreground if it is in reverse video
+func shown_background(st vt.CellStyle) vt.CellColor {
+	if st.Attrs.Reverse() != 0 {
+		return st.Fg
+	}
+	return st.Bg
+}
+
 // The cells of the rows shown that are selected, as x, others as spaces
 func selected_cells(t *testing.T, a *app) []string {
 	t.Helper()
@@ -59,12 +67,14 @@ func selected_cells(t *testing.T, a *app) []string {
 	for y, row := range frame.Rows {
 		p.Parse(fmt.Appendf(nil, "\x1b[%dH%s", y+1, row))
 	}
-	sel := cell_color(a.colors.select_bg)
+	var st vt.CellStyle
+	a.colors.selection_style(&st)
+	sel := shown_background(st)
 	ans := make([]string, len(frame.Rows))
 	for y := range ans {
 		var b strings.Builder
 		for x := range a.view.columns {
-			if s.Line(uint(y)).Style(x).Bg == sel {
+			if shown_background(*s.Line(uint(y)).Style(x)) == sel {
 				b.WriteByte('x')
 			} else {
 				b.WriteByte(' ')
@@ -141,9 +151,20 @@ func TestHyperlinkHintsMove(t *testing.T) {
 	// a label of two chars, as when there are many links, for the link in
 	// the last column, is drawn in the window
 	a.hints.hints[2].label = "dd"
+	var labels []string
+	a.term.(*sim_terminal).on_draw = func(x, y int, text string) {
+		if strings.HasSuffix(text, "dd\x1b[m") {
+			labels = append(labels, text)
+		}
+	}
 	if err := a.draw(); err != nil {
 		t.Fatal(err)
 	}
+	// in the colors of the hints
+	if want := "\x1b[1;" + a.colors.hint.sgr() + "mdd\x1b[m"; !slices.Equal(labels, []string{want}) {
+		t.Fatalf("the label drawn: %q not %q", labels, want)
+	}
+	a.term.(*sim_terminal).on_draw = nil
 	rows := func() []string {
 		ans := []string{}
 		for _, r := range a.term.(*sim_terminal).rows[:3] {
@@ -306,6 +327,16 @@ func TestHyperlinks(t *testing.T) {
 	}
 	if got := string(a.term.(*sim_terminal).rows[0][4]); got != "t" {
 		t.Fatalf("the label is not removed: %#v", got)
+	}
+	// the state of the lock keys does not stop labels being typed
+	if err := a.dispatch_action("hyperlink_hints", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.on_key_event(&loop.KeyEvent{Type: loop.PRESS, Key: "a", Mods: loop.CAPS_LOCK | loop.NUM_LOCK}); err != nil {
+		t.Fatal(err)
+	}
+	if a.hints != nil || a.message != "Opened https://example.com" {
+		t.Fatalf("with lock modifiers, hints: %v message: %#v", a.hints, a.message)
 	}
 	if diff := cmp.Diff([]string{"a", "s", "aa", "am", "mm"}, []string{hint_labels(2)[0], hint_labels(2)[1], hint_labels(27)[0], hint_labels(27)[25], hint_labels(26 * 26)[675]}); diff != "" {
 		t.Fatal(diff)
