@@ -367,6 +367,25 @@ text in the status line. With :code:`auto`, they are those of
 """,
 )
 color_opt('status_mode_bg', 'auto', auto=True)
+color_opt(
+    'man_bold_color',
+    'auto',
+    auto=True,
+    long_text="""
+The colors of the bold text and of the underlined text of man pages, such as
+their headings and the arguments of commands, see :ref:`pager_man`. Text that
+has a color of its own keeps it. With :code:`auto`, the text is in the
+foreground of the terminal, as :program:`man` formats it. For example, to show
+the bold text in the red of the palette of the terminal, and the underlined
+text in its green, with both light and dark colors::
+
+    man_bold_color 1
+    dark_man_bold_color 1
+    man_underline_color 2
+    dark_man_underline_color 2
+""",
+)
+color_opt('man_underline_color', 'auto', auto=True)
 egr()  # }}}
 
 # mouse {{{
@@ -586,6 +605,24 @@ map(
 map('Select lines with the keyboard', 'start_line_selection --allow-fallback=shifted,ascii shift+v start_visual_selection line')
 map('Open a hyperlink with the keyboard', 'hyperlink_hints --allow-fallback=shifted,ascii o hyperlink_hints')
 map(
+    'Go back to the previous man page',
+    'man_back --allow-fallback=shifted,ascii ctrl+t man_back',
+    long_text="""
+Go back to the man page shown before the one opened last, from a reference to
+it, see :ref:`pager_man`.
+""",
+)
+map(
+    'Scroll to the next section of a man page',
+    'next_section alt+down scroll_to next-section',
+    long_text="""
+Show the heading of the next section or subsection of the man page at the top
+of the window, see :ref:`pager_man`. A count typed first, such as :kbd:`3`,
+goes that many sections on.
+""",
+)
+map('Scroll to the previous section of a man page', 'prev_section alt+up scroll_to prev-section')
+map(
     'Type a command',
     'command_mode --allow-fallback=shifted,ascii : command_mode',
     long_text='Type a command as in vim, such as :code:`:quit`, see :ref:`pager_commands`.',
@@ -650,10 +687,14 @@ OPTIONS = partial(
     """\
 --role
 default=pager
-choices=pager,scrollback
+choices=pager,scrollback,man
 The role the pager is used for. The default is a standard less like pager. With
 :code:`scrollback`, as the :opt:`scrollback_pager` of kitty, it also shows the
-images in the scrollback.
+images in the scrollback. With :code:`man`, as the :code:`MANPAGER` of
+:program:`man`, see :ref:`pager_man`, the name of the man page, from
+:code:`MAN_PN`, is shown in the status line, the text is not highlighted as
+source code, and the references to other man pages in it are links that open
+them in the pager.
 
 
 --title

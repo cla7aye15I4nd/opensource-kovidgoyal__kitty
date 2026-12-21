@@ -159,7 +159,8 @@ Detailed list of changes
   and has a scrollbar, with search marks, incremental searching, hyperlinks and various
   other advanced features. The scrollback it shows is live, it follows the output of the
   window, including the changes to its screen, while it is open, as does the output
-  of a command that is running, until it finishes.
+  of a command that is running, until it finishes. It can also be used to
+  :ref:`read man pages <pager_man>`.
 
 - A new :doc:`choose-app kitten </kittens/choose-app>` to choose the
   application used to open files and URLs from a grid of icons, with a
@@ -255,10 +256,14 @@ Detailed list of changes
 - Linux: Add translations of the names and descriptions in the desktop files
   for many languages
 
-- The kitten binary is now ~8MB smaller. xz compressed versions of the
-  standalone kitten binaries are also provided, ~70% smaller, and are used
-  automatically by the :doc:`ssh kitten </kittens/ssh>` to install kitten on
-  remote machines that have :program:`xz`
+- xz compressed versions of the standalone kitten binaries are now provided,
+  ~70% smaller, and are used automatically by the :doc:`ssh kitten
+  </kittens/ssh>` to install kitten on remote machines that have :program:`xz`
+
+- Syntax highlighting in the :doc:`diff </kittens/diff>`, :doc:`pager
+  </kittens/pager>` and :doc:`choose-files </kittens/choose-files>` kittens now
+  uses tree-sitter grammars, making it several times faster and more accurate,
+  and kitten starts up faster
 
 - kitten @: Fix connecting to kitty via ``ip4:``, ``ip6:`` and IPv6 addresses
   not enclosed in brackets, such as ``tcp6:::1:1234``, which is the form in
@@ -401,6 +406,12 @@ Detailed list of changes
   deleting several space delimited words across a line break deleting the wrong
   text (:pull:`11106`)
 
+- ssh kitten: Fix a working directory reported by a program via OSC 7 being able
+  to run commands on the remote host when opening a new window with the current
+  working directory on hosts where :file:`/bin/sh` is bash. Now only simple
+  ``$VAR`` and ``${VAR}`` references are expanded in the :opt:`cwd <kitten-ssh.cwd>`
+  and :opt:`env <kitten-ssh.env>` options, matching the documentation
+
 - :code:`kitten @ launch`: A new :option:`kitten @ launch --capture-output` option to get the output of
   the program along with its exit code when using :option:`kitten @ launch --wait-for-child-to-exit`,
   which now reports the exit code of the program, not of the shell run after it, with
@@ -417,6 +428,9 @@ Detailed list of changes
 - Desktop notifications protocol: Allow specifying the icon of the application
   sending the notification separately from the notification icon, with the new
   ``N`` key and the :option:`kitty +kitten notify --app-icon` option (:iss:`11132`)
+
+- :opt:`filter_notification`: Fix rules such as ``type:chat or title:Ready``
+  being ignored when a notification has no type or none of its types match
 
 - Line editing in kittens: Fix command history from other running instances,
   such as other :code:`kitten @` shells, being lost when saving history
@@ -435,6 +449,9 @@ Detailed list of changes
   engine. They can now be used with the icat kitten, :opt:`background_image`,
   :opt:`window_logo_path`, the choose files kitten previews and so on, without
   needing ImageMagick
+
+- diff kitten: Fix a "line mismatch" error when diffing files that contain a
+  carriage return in the middle of a line (:pull:`11150`)
 
 
 0.51.1 [2026-11-23]
