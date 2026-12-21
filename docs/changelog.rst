@@ -255,6 +255,16 @@ Detailed list of changes
 - Linux: Add translations of the names and descriptions in the desktop files
   for many languages
 
+- The kitten binary is now ~8MB smaller. xz compressed versions of the
+  standalone kitten binaries are also provided, ~70% smaller, and are used
+  automatically by the :doc:`ssh kitten </kittens/ssh>` to install kitten on
+  remote machines that have :program:`xz`
+
+- kitten @: Fix connecting to kitty via ``ip4:``, ``ip6:`` and IPv6 addresses
+  not enclosed in brackets, such as ``tcp6:::1:1234``, which is the form in
+  :envvar:`KITTY_LISTEN_ON` when kitty listens on such an address. Also
+  ``tcp4:`` and ``tcp6:`` with IP addresses now use the specified address family
+
 - macOS: kitty now requires macOS 14 or newer
 
 - Building kitty now requires libfribidi, libbrotlidec (except on macOS), the
@@ -416,6 +426,15 @@ Detailed list of changes
   (IME) with the private mode ``737769`` from the foot terminal or its alias
   ``8441`` from RLogin, for example, to disable the IME in the normal mode of
   vim. On macOS the mode is reported but has no effect yet (:iss:`10142`)
+
+- URL detection: Fix URLs in brackets that themselves contain brackets, such as
+  ``(https://en.wikipedia.org/wiki/Mercury_(planet))``, being cut short when
+  hovering or using the hints kitten (:pull:`11145`)
+
+- Add support for JPEG XL images, including animated ones, to the builtin image
+  engine. They can now be used with the icat kitten, :opt:`background_image`,
+  :opt:`window_logo_path`, the choose files kitten previews and so on, without
+  needing ImageMagick
 
 
 0.51.1 [2026-11-23]

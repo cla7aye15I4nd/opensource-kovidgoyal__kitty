@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/netip"
 	"os/exec"
 	"regexp"
 	"slices"
@@ -18,7 +19,6 @@ import (
 
 	"github.com/dlclark/regexp2/v2"
 	"github.com/dlclark/regexp2/v2/syntax"
-	"github.com/seancfoley/ipaddress-go/ipaddr"
 
 	"github.com/kovidgoyal/kitty"
 	"github.com/kovidgoyal/kitty/tools/config"
@@ -130,6 +130,33 @@ func closing_bracket_for(ch string) string {
 	return ""
 }
 
+// The index in text of the closing bracket that matches an opening bracket
+// before it. Brackets opened and closed in text, such as in
+// https://en.wikipedia.org/wiki/Foo_(bar), are skipped. Quotes have no
+// nesting, so for them it is the first closing quote.
+func index_of_closing_bracket(text, opener, closer string) int {
+	switch opener {
+	case "(", "[", "{", "<":
+	default:
+		return strings.Index(text, closer)
+	}
+	// The brackets are ASCII, so they cannot be part of a multibyte UTF-8 char
+	o, c := opener[0], closer[0]
+	depth := 0
+	for i := 0; i < len(text); i++ {
+		switch text[i] {
+		case o:
+			depth++
+		case c:
+			if depth == 0 {
+				return i
+			}
+			depth--
+		}
+	}
+	return -1
+}
+
 func char_at(s string, i int) string {
 	ans, _ := utf8.DecodeRuneInString(s[i:])
 	if ans == utf8.RuneError {
@@ -186,10 +213,12 @@ var PostProcessorMap = sync.OnceValue(func() map[string]PostProcessorFunc {
 			for e > 1 && is_punctuation(char_before(text, e)) { // remove trailing punctuation
 				e--
 			}
-			// truncate url at closing bracket/quote
+			// truncate url at closing bracket/quote, looking only in the URL
+			// so that it is never extended into the text after it
 			if s > 0 && e <= len(text) {
-				if q := closing_bracket_for(char_before(text, s)); q != "" {
-					idx := strings.Index(text[s:], q)
+				before := char_before(text, s)
+				if q := closing_bracket_for(before); q != "" {
+					idx := index_of_closing_bracket(text[s:e], before, q)
 					if idx > 0 {
 						e = s + idx
 					}
@@ -205,8 +234,7 @@ var PostProcessorMap = sync.OnceValue(func() map[string]PostProcessorFunc {
 		"brackets": matching_remover("(", "{", "[", "<"),
 		"quotes":   matching_remover("'", `"`, "“", "‘"),
 		"ip": func(text string, s, e int) (int, int) {
-			addr := ipaddr.NewHostName(text[s:e])
-			if !addr.IsAddress() {
+			if _, err := netip.ParseAddr(text[s:e]); err != nil {
 				return -1, -1
 			}
 			return s, e
