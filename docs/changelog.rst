@@ -144,6 +144,16 @@ Detailed list of changes
   --dock-spec`, the :code:`--dock-edge`, :code:`--dock-size` and
   :code:`--dock-skip-focus` options are deprecated
 
+- Run programs in :doc:`domains </kittens/daemon>` so that they keep running when kitty
+  quits, using :option:`launch --domain`. Use :ac:`connect_domain` to get their
+  windows back, arranged as they were, or :option:`kitty --resume` to do so when
+  starting kitty, and :code:`kitten domain` to list the domains and the programs
+  in them. Domains can also be on :ref:`other computers <domain_ssh>`, using
+  ssh. Session files can use domains as well, with the new ``domain`` keyword.
+  The programs in domains keep running when kitty is updated. Other kitty
+  instances can :ref:`view the windows <domain_read_only>` of a domain while
+  they are being used (:iss:`11109`)
+
 - The confirmations and questions kitty asks, such as when closing a tab or OS
   window or when a program wants to read the clipboard, are now shown in
   translucent popups floating over the window, sized to fit.
@@ -259,6 +269,7 @@ Detailed list of changes
 - xz compressed versions of the standalone kitten binaries are now provided,
   ~70% smaller, and are used automatically by the :doc:`ssh kitten
   </kittens/ssh>` to install kitten on remote machines that have :program:`xz`
+  and by :code:`kitten update-self`
 
 - Syntax highlighting in the :doc:`diff </kittens/diff>`, :doc:`pager
   </kittens/pager>` and :doc:`choose-files </kittens/choose-files>` kittens now
@@ -365,6 +376,9 @@ Detailed list of changes
   when ``PATH`` contains a space (:pull:`11004`) or dropping environment
   variables on bash >= 5.2
 
+- ssh kitten: Fix running a command on the remote host failing for most commands
+  when :opt:`kitten-ssh.interpreter` is set to python
+
 - ssh kitten: Split the destination into user and host at the last ``@``, like
   ssh does, so that :file:`ssh.conf` settings apply to user names containing
   an ``@`` (:pull:`11018`)
@@ -445,6 +459,14 @@ Detailed list of changes
   ``(https://en.wikipedia.org/wiki/Mercury_(planet))``, being cut short when
   hovering or using the hints kitten (:pull:`11145`)
 
+- Match :opt:`url_prefixes` such as ``git+ssh`` and ``web.demo`` literally in the
+  hints kitten and when quoting URLs pasted at a shell prompt
+
+- Hints kitten: Fix :opt:`url_prefixes` containing commas, repeated spaces or
+  upper case letters being read differently than by kitty itself, and empty
+  entries in it or in ``--url-prefixes`` causing text such as ``://example``
+  to be matched
+
 - Add support for JPEG XL images, including animated ones, to the builtin image
   engine. They can now be used with the icat kitten, :opt:`background_image`,
   :opt:`window_logo_path`, the choose files kitten previews and so on, without
@@ -466,6 +488,9 @@ Detailed list of changes
 - hints kitten: Fix a crash when the regular expression has a group that does
   not participate in a match, such as an optional group or one side of an
   alternation (:pull:`11152`)
+
+- Fix the area outside rounded window borders not matching the window margin when
+  using :opt:`background_opacity` or a :opt:`background_image` (:pull:`11156`)
 
 
 0.51.1 [2026-11-23]

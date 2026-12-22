@@ -5,7 +5,7 @@ import os
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 from typing import Any, cast
 from unittest.mock import Mock, patch
 
@@ -14,6 +14,15 @@ from kitty.os_window_size import WindowSize, WindowSizes, initial_window_size_fu
 from kitty.session import get_os_window_sizing_data, parse_session, save_as_session
 
 from .base import BaseTest, parse_bytes
+
+
+def fake_window_list(groups, **kw):
+    from kitty.window_list import WindowList
+
+    ans = SimpleNamespace(active_group=groups[0], groups=groups, tab_docks=(), tab_floats=(), dock_owner=lambda g: None)
+    ans.__dict__.update(kw)
+    ans.groups_to_save = MethodType(WindowList.groups_to_save, ans)
+    return ans
 
 
 class TestSessions(BaseTest):
@@ -196,6 +205,7 @@ class TestSessions(BaseTest):
                     tabref=lambda: tab,
                     serialized_child=lambda ser_opts: SerializedChild(),
                     cwd_for_serialization=lambda serialized: tmp,
+                    child=SimpleNamespace(remote_domain='', is_temporary=False),
                     last_focused_at=wid,
                     as_launch_command=Mock(return_value=['launch', '/bin/true', label]),
                 )
@@ -203,14 +213,7 @@ class TestSessions(BaseTest):
             ]
             os_window_dock = windows[3]
             groups = [Group(w) for w in windows[:3]]
-            tab.windows = SimpleNamespace(
-                active_group=groups[1],
-                groups=groups,
-                tab_docks=(),
-                tab_floats=(),
-                dock_owner=lambda g: None,
-                is_in_os_window_scope=lambda w: w is os_window_dock,
-            )
+            tab.windows = fake_window_list(groups, active_group=groups[1], is_in_os_window_scope=lambda w: w is os_window_dock)
             tab.active_window = windows[1]
             tab.serialize_state_as_session = partial(Tab.serialize_state_as_session, cast(Tab, tab))
             tm = SimpleNamespace(tabs=[tab], active_tab=tab, wm_class='', wm_name='', os_window_docks=(), os_window_floats=())
@@ -287,6 +290,7 @@ class TestSessions(BaseTest):
                 os_window_id=0,
                 tab_id=0,
                 cwd_for_serialization=lambda serialized: str(path),
+                child=SimpleNamespace(remote_domain='', is_temporary=False),
                 last_focused_at=0,
                 creation_spec=creation_spec,
                 actions_on_close=(),
@@ -311,7 +315,7 @@ class TestSessions(BaseTest):
                 (original / name).mkdir(parents=True)
             groups = [make_group(i, original / name) for i, name in enumerate(names, 1)]
             tab = SimpleNamespace(
-                windows=SimpleNamespace(active_group=groups[0], groups=groups, tab_docks=(), tab_floats=(), dock_owner=lambda g: None),
+                windows=fake_window_list(groups),
                 enabled_layouts=['tall'],
                 _current_layout_name='tall',
                 name=literal,
@@ -361,6 +365,7 @@ class TestSessions(BaseTest):
             os_window_id=0,
             tab_id=0,
             creation_spec=WindowCreationSpec(hold=True, hold_after_ssh=True),
+            child=SimpleNamespace(remote_domain='', is_temporary=False),
             actions_on_close=(),
             actions_on_focus_change=(),
             actions_on_removal=(),
@@ -379,7 +384,8 @@ class TestSessions(BaseTest):
             (session,) = parse_session('cd /tmp\n' + session_launch_line(args), opts)
             spec = cast(LaunchSpec, session.tabs[0].windows[0].launch_spec)
             tab.new_window.reset_mock()
-            self.assertIs(launch(boss, spec.opts, spec.args, target_tab=tab, force_target_tab=True), child_window)
+            q = session.tabs[0].windows[0].domain_window
+            self.assertIs(launch(boss, spec.opts, spec.args, target_tab=tab, force_target_tab=True, domain_window=q), child_window)
 
         for cwd in ('', '/var/tmp'):
             with self.subTest(cwd=cwd):
@@ -393,6 +399,62 @@ class TestSessions(BaseTest):
         self.assertTrue(tab.new_window.call_args.kwargs['hold_after_ssh'])
         with self.assertRaisesRegex(ValueError, '--hold-after-ssh can only be supplied'):
             load(['launch', '--cwd=/tmp', '--hold-after-ssh', '/bin/true'])
+
+        # domains
+        def domain_for(*args: str) -> str:
+            load(['launch', *args])
+            return cast(str, tab.new_window.call_args.kwargs['domain'])
+
+        def domain_window() -> tuple[str, str]:
+            return tuple(tab.new_window.call_args.kwargs['domain_window'])
+
+        window.creation_spec = WindowCreationSpec(domain='local:a')
+        window.child = SimpleNamespace(remote_domain='', is_temporary=False, domain_address='local:a', domain_group='mail', uid_in_domain='ABC')
+        saved = Window.as_launch_command(cast(Window, window), default_save_as_session_opts(), '', serialized=SerializedChild())[1:]
+        self.ae(domain_for(*saved), 'local:a')
+        self.ae(domain_window(), ('mail', 'ABC'))
+        opts.domain = {'name': 'local:b'}
+        self.ae(domain_for('--domain=name'), 'local:b')
+        self.ae(domain_for('--domain=.'), '')
+        source = SimpleNamespace(id=1, effective_session_name='', child=SimpleNamespace(remote_domain='', domain_address='local:src', domain_group='mail'))
+        boss.active_window_for_cwd = source
+        self.ae(domain_for('--domain=.'), 'local:src')
+        self.ae(domain_window(), ('mail', ''))
+        self.ae(domain_for('--domain=name'), 'local:b')
+        self.ae(domain_window(), ('', ''))
+        self.ae(domain_for('--cwd=current'), 'local:src')
+        self.ae(domain_for('--cwd=current', '--domain=!'), '')
+        self.ae(domain_for('--cwd=/'), '')
+        with self.assertRaises(ValueError):
+            load(['launch', '--domain=unknown'])
+
+        def domains_in(text: str) -> list[tuple[str, str]]:
+            return [
+                (getattr(w.launch_spec, 'opts', SimpleNamespace(domain='')).domain or '', w.domain_window.group)
+                for s in parse_session(text, opts)
+                for t in s.tabs
+                for w in t.windows
+            ]
+
+        self.ae(
+            domains_in('launch\ndomain name\nlaunch\nlaunch --domain=!\ndomain "local:a b" "my mail"\nlaunch\ndomain !\nlaunch\nnew_tab\nlaunch'),
+            [('', ''), ('local:b', ''), ('!', ''), ('local:a b', 'my mail'), ('', ''), ('', '')],
+        )
+        # the window that is created when there are none
+        self.ae(domains_in('new_tab x\ndomain local: mail'), [('local:', 'mail')])
+        self.ae(domains_in('domain local: mail\nnew_os_window\nlayout tall'), [('local:', 'mail'), ('', '')])
+        (session,) = parse_session('cd /tmp\ndomain local:', opts)
+        self.ae(cast(LaunchSpec, session.tabs[0].windows[0].launch_spec).opts.cwd, '/tmp')
+        # paths are not those of the other computer
+        (session,) = parse_session('cd /tmp\ndomain "ssh://h/x -p 1"\nlaunch\nlaunch --cwd=dir', opts)
+        specs = [cast(LaunchSpec, w.launch_spec).opts for w in session.tabs[0].windows]
+        self.ae([(s.domain, s.cwd) for s in specs], [('ssh://h/x -p 1', None), ('ssh://h/x -p 1', 'dir')])
+        # these are run on this computer
+        (session,) = parse_session('cd /tmp\ndomain ssh://h\nlaunch --type=background', opts)
+        self.ae(session.tabs[0].windows[0].launch_spec.opts.cwd, '/tmp')
+        for bad in ('unknown', '.', 'local: a b', 'ssh:'):
+            with self.assertRaises(ValueError, msg=bad):
+                domains_in(f'domain {bad}\nlaunch')
 
     def test_session_cwd_resolution(self) -> None:
         from kitty.child import Child
@@ -560,6 +622,7 @@ class TestSessions(BaseTest):
                         id=gid * 10 + i,
                         serialized_child=lambda ser_opts: SerializedChild(),
                         cwd_for_serialization=lambda serialized, cwd=cwd: cwd,
+                        child=SimpleNamespace(remote_domain='', is_temporary=False),
                         as_launch_command=lambda ser_opts, cwd, **kw: ['launch'] + ([f'--cwd={cwd}'] if cwd else []) + [f'--var={evil_var}'],
                     )
                     for i, cwd in enumerate(cwds)
@@ -568,7 +631,7 @@ class TestSessions(BaseTest):
 
         groups = [Group(1, evil_cwd, evil_cwd), Group(2, '/home')]
         tab = SimpleNamespace(
-            windows=SimpleNamespace(active_group=groups[0], groups=groups, tab_docks=(), tab_floats=(), dock_owner=lambda g: None),
+            windows=fake_window_list(groups),
             enabled_layouts=['tall'],
             _current_layout_name='tall',
             name='name' + injected,
@@ -584,6 +647,14 @@ class TestSessions(BaseTest):
         self.ae([w.launch_spec.opts.cwd for w in t.windows], [evil_cwd, evil_cwd, '/home'])
         self.ae({tuple(w.launch_spec.opts.var) for w in t.windows}, {(evil_var,)})
         self.ae({w.launch_spec.opts.type for w in t.windows}, {'window'})
+        # directories on other computers are never those of the tab
+        remote = Group(3, '/r', '/r', '/home')
+        for w in remote:
+            w.child.remote_domain = 'ssh://h'
+        groups.append(remote)
+        lines = Tab.serialize_state_as_session(cast(Tab, tab), '/', None, default_save_as_session_opts())
+        self.assertIn('cd /home', lines)
+        self.ae([x.split()[1] for x in lines if x.startswith('launch')][-3:], ['--cwd=/r', '--cwd=/r', '--cwd=/home'])
 
     def test_scrollback_for_restore(self) -> None:
         from kitty.logout_session import sanitize_restored_output, scrollback_for_restore

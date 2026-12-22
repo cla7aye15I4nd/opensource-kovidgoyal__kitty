@@ -1319,6 +1319,9 @@ class Screen:
     def visual_line(self, num: int) -> Line:
         pass
 
+    def cursor_position(self, line: int, column: int) -> None: ...
+    def linefeed(self) -> None: ...
+    def carriage_return(self) -> None: ...
     def draw(self, text: str) -> None:
         pass
 
@@ -1560,7 +1563,11 @@ def set_window_render_data(
     cp_top: int,
     cp_right: int,
     cp_bottom: int,
+    allow_crop: bool = False,
 ) -> None:
+    pass
+
+def test_update_crop(screen: Screen, columns: int, lines: int, steps: tuple[tuple[int, int, bool, int], ...]) -> tuple[tuple[int, int], ...]:
     pass
 
 def truncate_point_for_length(text: str, num_cells: int, start_pos: int = 0) -> int:
@@ -1606,7 +1613,7 @@ class ChildMonitor:
     def shutdown_monitor(self) -> None:
         pass
 
-    def inject_peer(self, fd: int) -> int: ...
+    def inject_peer(self, fd: int, is_domain: bool = False) -> int: ...
     def fail_next_accepts(self, n: int) -> int: ...
     def set_wakeup_fd(self, fd: int) -> None: ...
     def parse_input_once(self) -> bool: ...
@@ -1742,6 +1749,11 @@ def get_click_interval() -> float:
 def glfw_get_keyboard_repeat_interval() -> float:
     pass
 
+# Both return False if the connection is already closed. When fd is specified it
+# is sent with the message, and closed, even on failure.
+def send_message_to_domain(peer_id: int, data: bytes | memoryview, fd: int = -1) -> bool: ...
+def close_connection_to_domain(peer_id: int) -> bool: ...
+def peer_uid(fd: int) -> int: ...
 def send_data_to_peer(peer_id: int, data: Union[str, bytes], is_async_response: bool = False) -> None:
     pass
 

@@ -10,11 +10,12 @@ from copy import copy
 from typing import Any, Literal, NamedTuple, TypedDict
 
 from .boss import Boss
-from .child import Child
+from .child import BaseChild
 from .cli import parse_args
 from .cli_stub import LaunchCLIOptions
 from .clipboard import set_clipboard_string, set_primary_selection
 from .constants import is_wayland
+from .domains import DomainWindow, address_of_domain, is_remote_domain
 from .fast_data_types import (
     COLOR_LAYER_WINDOW,
     add_timer,
@@ -422,6 +423,16 @@ command within a session file has no effect as the window is always added to the
 session belonging to that file.
 
 
+--domain
+Run the program in the specified :doc:`domain </kittens/daemon>`, so that it keeps running when kitty
+quits. Either the name of a domain defined with :opt:`domain` or an address, such as :code:`local:`.
+Use :code:`.` for the domain of the :option:`source window <launch --source-window>`, if any.
+By default, the program is run in the domain of the :option:`source window <launch --source-window>`
+when :option:`launch --cwd` is set to use the working directory from that window, otherwise it is
+run by kitty itself. To force it to be run by kitty itself, use the value :code:`!`. Has no effect for the
+:code:`background`, :code:`clipboard` and :code:`primary` types.
+
+
 --env
 {env_docs}
 
@@ -709,9 +720,21 @@ def parse_launch_args(args: Sequence[str] | None = None) -> LaunchSpec:
     return LaunchSpec(opts, args)
 
 
-def get_env(opts: LaunchCLIOptions, active_child: Child | None = None, base_env: dict[str, str] | None = None) -> dict[str, str]:
+def remote_domain_for_launch(opts: LaunchCLIOptions, source_child: BaseChild) -> str:
+    """The domain on another computer in which the program will be run, if any. Only its own environment is meaningful there."""
+    if opts.type in non_window_launch_types:
+        return ''  # always run on this computer
+    if opts.domain == '.' or (not opts.domain and opts.cwd in CwdRequestType.__members__):
+        return source_child.remote_domain
+    if opts.domain in (None, '', '!'):
+        return ''
+    ans = address_of_domain(opts.domain or '')
+    return ans if is_remote_domain(ans) else ''
+
+
+def get_env(opts: LaunchCLIOptions, active_child: BaseChild | None = None, base_env: dict[str, str] | None = None) -> dict[str, str]:
     env: dict[str, str] = {}
-    if opts.copy_env and active_child:
+    if opts.copy_env and active_child and active_child.remote_domain == remote_domain_for_launch(opts, active_child):
         env.update(active_child.foreground_environ)
     if base_env is not None:
         env.update(base_env)
@@ -991,7 +1014,7 @@ def process_exit_token_pipe(token: str) -> int:
     return r
 
 
-def watch_for_held_program_exit(boss: Boss, window: Window, token: str, child_death_callback: Callable[[int, Exception | None], None]) -> None:
+def watch_for_held_program_exit(window: Window, token: str, child_death_callback: Callable[[int, Exception | None], None]) -> None:
     # The program run with --hold is run by the run-shell kitten, which then
     # runs the shell, so it tells kitty when the program exits, with the token.
     # If it does not, because the window is closed before the program exits or
@@ -1006,7 +1029,7 @@ def watch_for_held_program_exit(boss: Boss, window: Window, token: str, child_de
 
     reported = False
     window.on_held_program_exit = token.encode(), report
-    boss.monitor_pid(window.child.pid or 0, report)
+    window.child.notify_on_exit(report)
 
 
 def _launch(
@@ -1025,6 +1048,7 @@ def _launch(
     expand_cwd: bool = True,
     *,
     overlay_target: Window | None = None,
+    domain_window: DomainWindow | None = None,
 ) -> Window | None:
     source_window = boss.active_window_for_cwd
     if opts.source_window:
@@ -1148,7 +1172,9 @@ def _launch(
 
     cmd = args or None
     if opts.copy_cmdline and source_child:
-        cmd = source_child.foreground_cmdline
+        # what another computer says is running there must not be run on this one
+        if not source_child.remote_domain or source_child.remote_domain == remote_domain_for_launch(opts, source_child):
+            cmd = source_child.foreground_cmdline
     active = boss.active_window
     # Checked before creating the new window, as a new OS window can take the focus
     kitty_was_focused = current_focused_os_window_id() > 0
@@ -1237,6 +1263,17 @@ def _launch(
             case '':
                 if kw['cwd_from'] is not None and source_window:
                     add_to_session = source_window.effective_session_name
+        match opts.domain or '':
+            case '' | '.' as q:
+                # anything using the working directory of a window has to run on the same computer
+                if source_child and (q == '.' or kw['cwd_from'] is not None):
+                    domain, domain_window = source_child.domain_address, DomainWindow(source_child.domain_group)
+                else:
+                    domain, domain_window = '', DomainWindow()
+            case '!':
+                domain, domain_window = '', DomainWindow()
+            case _:
+                domain, domain_window = address_of_domain(opts.domain or ''), domain_window or DomainWindow()
         kw['hold'] = opts.hold
         dock_owner: WindowGroup | None = None
         if opts.type in dock_launch_types:
@@ -1275,6 +1312,8 @@ def _launch(
                     dock_owner=dock_owner,
                     launch_request=launch_request,
                     process_exit_token_fd=token_fd,
+                    domain=domain,
+                    domain_window=domain_window,
                     **kw,
                 )
             finally:
@@ -1284,9 +1323,9 @@ def _launch(
             new_window.created_in_session_name = add_to_session
             if child_death_callback is not None:
                 if process_exit_token:
-                    watch_for_held_program_exit(boss, new_window, process_exit_token, child_death_callback)
+                    watch_for_held_program_exit(new_window, process_exit_token, child_death_callback)
                 else:
-                    boss.monitor_pid(new_window.child.pid or 0, child_death_callback)
+                    new_window.child.notify_on_exit(child_death_callback)
             if new_window.creation_spec:
                 if opts.watcher:
                     new_window.creation_spec = new_window.creation_spec._replace(watchers=tuple(opts.watcher))
@@ -1358,6 +1397,7 @@ def launch(
     expand_cwd: bool = True,
     *,
     overlay_target: Window | None = None,
+    domain_window: DomainWindow | None = None,
 ) -> Window | None:
     if opts.keep_focus and is_modal_launch(opts):
         # A modal window always takes the focus, it keeps it until it is closed
@@ -1382,6 +1422,7 @@ def launch(
             use_launch_wrapper,
             expand_cwd,
             overlay_target=overlay_target,
+            domain_window=domain_window,
         )
     finally:
         if opts.keep_focus and active:
@@ -1786,6 +1827,8 @@ def remote_edit(msg: str, window: Window) -> None:
         return
     cmdline = get_editor(path_to_edit=c.file_localpath, line_number=c.line_number)
     c.opts.source_window = c.opts.next_to = f'id:{window.id}'
+    if remote_domain_for_launch(c.opts, window.child):
+        c.opts.domain = '!'
     # The editor edits a temporary file kitty creates locally, so it must not
     # be run via the user's launch wrapper, which might run it in a container
     w = launch(get_boss(), c.opts, cmdline, use_launch_wrapper=False)
@@ -1797,21 +1840,17 @@ def remote_edit(msg: str, window: Window) -> None:
             q.abort_signaled = 'replaced'
         edits_in_flight[window.id] = c
         w.actions_on_close.append(c.on_edit_window_close)
-        editor_pid = w.child.pid
-        if editor_pid:
 
-            def on_editor_pid_death(wait_status: int, err: Exception | None) -> None:
-                c.editor_exit_code = os.waitstatus_to_exitcode(wait_status) if err is None else 1
-                c.check_status()
+        def on_editor_death(wait_status: int, err: Exception | None) -> None:
+            c.editor_exit_code = os.waitstatus_to_exitcode(wait_status) if err is None else 1
+            c.check_status()
 
-            try:
-                get_boss().monitor_pid(editor_pid, on_editor_pid_death)
-            except RuntimeError:
-                # PID monitoring table is full. The fallback timer in
-                # on_edit_window_close will set editor_exit_code to 0.
-                log_error('edit-in-kitty: PID monitoring table full, editor exit code will not be tracked')
-        else:
-            c.editor_exit_code = 0
+        try:
+            w.child.notify_on_exit(on_editor_death)
+        except RuntimeError as err:
+            # For example, because the PID monitoring table is full. The fallback
+            # timer in on_edit_window_close will set editor_exit_code to 0.
+            log_error(f'edit-in-kitty: the exit code of the editor will not be tracked: {err}')
         c.schedule_check()
 
 
@@ -1823,6 +1862,7 @@ def clone_and_launch(msg: str, window: Window) -> None:
         c.opts.cwd = c.cwd
     c.opts.copy_colors = True
     c.opts.copy_env = False
+    c.opts.domain = c.opts.domain or '.'
     if c.opts.type in non_window_launch_types:
         c.opts.type = 'window'
     env_to_serialize = c.env or {}

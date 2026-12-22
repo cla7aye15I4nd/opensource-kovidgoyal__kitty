@@ -9,6 +9,7 @@ import (
 	"github.com/kovidgoyal/kitty/tools/utils"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -83,6 +84,16 @@ func TestHintMarking(t *testing.T) {
 	r(`"`+u+`" (x)`, u)
 	r("(https://a.com/f(x) and later)", "https://a.com/f(x)")
 	r("(https://a.com/x and more)", "https://a.com/x")
+	opts.UrlPrefixes = "git+ssh,ssh,web.demo"
+	r("git+ssh://example.org", "git+ssh://example.org")
+	r("web.demo://example.org", "web.demo://example.org")
+	r("webxdemo://example.org")
+	opts.UrlPrefixes = " http, ,web.demo,"
+	r("://example.org http://a.com web.demo://b.com", "http://a.com", "web.demo://b.com")
+	opts.UrlPrefixes = " ,"
+	if _, _, _, err := find_marks("://example.org", opts); err == nil {
+		t.Fatal("No error for an empty list of URL prefixes")
+	}
 	cols = 20
 
 	opts.Type = "linenum"
@@ -205,4 +216,16 @@ def mark(text, args, Mark, extra_cli_args, *a):
 	opts.Regex = "b"
 	os.WriteFile(simple, []byte(""), 0o600)
 	r("a b", `b`)
+}
+
+func TestHintURLPrefixesFromConfig(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "kitty.conf")
+	if err := os.WriteFile(path, []byte("url_prefixes HTTP,  git+ssh ,\tweb.demo,\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	actual := read_relevant_kitty_opts(path).Url_prefixes.AsSlice()
+	slices.Sort(actual)
+	if diff := cmp.Diff([]string{"git+ssh", "http", "web.demo"}, actual); diff != "" {
+		t.Fatalf("Incorrect URL prefixes:\n%s", diff)
+	}
 }

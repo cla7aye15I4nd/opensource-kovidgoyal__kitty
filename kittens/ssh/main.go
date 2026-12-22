@@ -122,6 +122,19 @@ func parse_kitten_args(found_extra_args []string, username, hostname_for_match s
 	return overrides, literal_env, nil
 }
 
+// The pid of the process that runs the programs in this window, connections are
+// shared by its windows, and what identifies the window to kitty. In windows that
+// belong to a domain it is the pid of the daemon. Empty if not in a kitty window.
+func kitty_window() (pid, id string) {
+	if pid, id = os.Getenv("KITTY_PID"), os.Getenv("KITTY_WINDOW_ID"); pid != "" && id != "" {
+		return pid, pid + "-" + id
+	}
+	if pid, id = os.Getenv("KITTY_DOMAIN_PID"), os.Getenv("KITTY_DOMAIN_WINDOW"); pid != "" && id != "" {
+		return pid, id
+	}
+	return "", ""
+}
+
 func connection_sharing_args(kitty_pid int) ([]string, error) {
 	rd := utils.RuntimeDir()
 	// Bloody OpenSSH generates a 40 char hash and in creating the socket
@@ -212,6 +225,8 @@ type connection_data struct {
 	listen_on          string
 	test_script        string
 	dont_create_shm    bool
+	// There is no tty on the remote host, the data is sent to the STDIN of the bootstrap script
+	read_from_stdin bool
 
 	shm_name         string
 	script_type      string
@@ -219,6 +234,7 @@ type connection_data struct {
 	replacements     map[string]string
 	request_id       string
 	bootstrap_script string
+	tarfile          string
 }
 
 func get_effective_ksi_env_var(x string) string {
@@ -266,6 +282,7 @@ func serialize_env(cd *connection_data, get_local_env func(string) (string, bool
 	add_env("COLORTERM", "truecolor")
 	env = append(env, cd.host_opts.Env...)
 	add_env("KITTY_WINDOW_ID", os.Getenv("KITTY_WINDOW_ID"))
+	add_env("KITTY_DOMAIN_WINDOW", os.Getenv("KITTY_DOMAIN_WINDOW"))
 	add_env("WINDOWID", os.Getenv("WINDOWID"))
 	if ksi != "" {
 		add_env("KITTY_SHELL_INTEGRATION", ksi)
@@ -426,7 +443,7 @@ func prepare_exec_cmd(cd *connection_data) string {
 	// line 1129 of ssh.c and on the remote side sshd.c runs the
 	// concatenated command as shell -c cmd
 	if cd.script_type == "py" {
-		return base64.RawStdEncoding.EncodeToString(utils.UnsafeStringToBytes(strings.Join(cd.remote_args, " ")))
+		return base64.StdEncoding.EncodeToString(utils.UnsafeStringToBytes(strings.Join(cd.remote_args, " ")))
 	}
 	args := make([]string, len(cd.remote_args))
 	for i, arg := range cd.remote_args {
@@ -473,7 +490,7 @@ func prepare_script(script string, replacements map[string]string) string {
 
 func bootstrap_script(cd *connection_data) (err error) {
 	if cd.request_id == "" {
-		cd.request_id = os.Getenv("KITTY_PID") + "-" + os.Getenv("KITTY_WINDOW_ID")
+		_, cd.request_id = kitty_window()
 	}
 	export_home_cmd := prepare_home_command(cd)
 	exec_cmd := ""
@@ -490,8 +507,9 @@ func bootstrap_script(cd *connection_data) (err error) {
 	if err != nil {
 		return err
 	}
+	cd.tarfile = base64.StdEncoding.EncodeToString(tfd)
 	data := map[string]string{
-		"tarfile":  base64.StdEncoding.EncodeToString(tfd),
+		"tarfile":  cd.tarfile,
 		"pw":       pw,
 		"hostname": cd.hostname_for_match, "username": cd.username,
 	}
@@ -527,6 +545,7 @@ func bootstrap_script(cd *connection_data) (err error) {
 	}
 	add_bool(cd.request_data, "REQUEST_DATA")
 	add_bool(cd.echo_on, "ECHO_ON")
+	add_bool(cd.read_from_stdin, "READ_FROM_STDIN")
 	sd := maps.Clone(replacements)
 	if cd.request_data {
 		maps.Copy(sd, sensitive_data)
@@ -751,9 +770,10 @@ func run_ssh(ssh_args, server_args, found_extra_args []string, ssh_config_channe
 	master_is_alive, master_checked := false, false
 	var control_master_args []string
 	if host_opts.Share_connections {
-		kpid, err := strconv.Atoi(os.Getenv("KITTY_PID"))
+		pid, _ := kitty_window()
+		kpid, err := strconv.Atoi(pid)
 		if err != nil {
-			return 1, fmt.Errorf("Invalid KITTY_PID env var not an integer: %#v", os.Getenv("KITTY_PID"))
+			return 1, fmt.Errorf("Invalid KITTY_PID env var not an integer: %#v", pid)
 		}
 		control_master_args, err = connection_sharing_args(kpid)
 		if err != nil {
@@ -1052,7 +1072,7 @@ func main(cmd *cli.Command, o *Options, args []string) (rc int, err error) {
 	defer cancel()
 	ssh_config_channel := ReadSSHConfig(ctx, ssh_args, server_args[0])
 
-	if os.Getenv("KITTY_WINDOW_ID") == "" || os.Getenv("KITTY_PID") == "" {
+	if _, id := kitty_window(); id == "" {
 		return 1, fmt.Errorf("The SSH kitten is meant to run inside a kitty window")
 	}
 	if !tty.IsTerminal(os.Stdin.Fd()) {
