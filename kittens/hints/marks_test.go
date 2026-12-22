@@ -156,6 +156,26 @@ func TestHintMarking(t *testing.T) {
 	// captures inside lookarounds can overlap subsequent matches
 	opts.Regex = `([αβγ])(?=([αβγ]+))`
 	r(`αβγ`, `α`, `β`)
+	// groups that did not participate in the match
+	opts.Regex = `(foo)?bar`
+	r(`a bar foobar`, `foo`)
+	opts.Regex = `(?P<x>foo)?bar`
+	marks := r(`a bar foobar`, `bar`, `foobar`)
+	if diff := cmp.Diff(marks[0].Groupdict, map[string]any{"x": ""}); diff != "" {
+		t.Fatalf("Did not get expected groupdict for a non-participating named group:\n%s", diff)
+	}
+	if diff := cmp.Diff(marks[1].Groupdict, map[string]any{"x": "foo"}); diff != "" {
+		t.Fatalf("Did not get expected groupdict for a participating named group:\n%s", diff)
+	}
+	opts.Type = "linenum"
+	opts.Regex = `(?P<path>\S+\.c)(?::(?P<line>\d+))?`
+	marks = r(`see a.c and b.c:3`, `a.c`, `b.c:3`)
+	if diff := cmp.Diff(marks[0].Groupdict, map[string]any{"path": "a.c", "line": ""}); diff != "" {
+		t.Fatalf("Did not get expected groupdict for linenum with no line number:\n%s", diff)
+	}
+	if diff := cmp.Diff(marks[1].Groupdict, map[string]any{"path": "b.c", "line": "3"}); diff != "" {
+		t.Fatalf("Did not get expected groupdict for linenum with a line number:\n%s", diff)
+	}
 
 	reset()
 	opts.Type = "word"
@@ -178,7 +198,7 @@ def mark(text, args, Mark, extra_cli_args, *a):
 `), 0o600)
 	opts.Type = "regex"
 	opts.CustomizeProcessing = simple
-	marks := r("漢字 b", `漢字`, `b`)
+	marks = r("漢字 b", `漢字`, `b`)
 	if diff := cmp.Diff(marks[0].Groupdict, map[string]any{"idx": float64(0), "args": []any{"extra1"}}); diff != "" {
 		t.Fatalf("Did not get expected groupdict from custom processor:\n%s", diff)
 	}

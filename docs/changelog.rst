@@ -453,6 +453,20 @@ Detailed list of changes
 - diff kitten: Fix a "line mismatch" error when diffing files that contain a
   carriage return in the middle of a line (:pull:`11150`)
 
+- OSC 52: Fix large copies to the primary selection being cut short and written
+  to the clipboard instead, and large copies to both the clipboard and the
+  primary selection not being written to the primary selection (:pull:`11154`)
+
+- Legacy keyboard mode: Fix the keypad digits 1 to 8 pressed with modifiers
+  not being encoded the same as the corresponding main keyboard digits, as is
+  done for the keypad digits 0 and 9. So now, for example, :kbd:`alt+KP_5` sends
+  the same bytes as :kbd:`alt+5` and :kbd:`ctrl+KP_3` the same as :kbd:`ctrl+3`
+  (:pull:`11155`)
+
+- hints kitten: Fix a crash when the regular expression has a group that does
+  not participate in a match, such as an optional group or one side of an
+  alternation (:pull:`11152`)
+
 
 0.51.1 [2026-11-23]
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

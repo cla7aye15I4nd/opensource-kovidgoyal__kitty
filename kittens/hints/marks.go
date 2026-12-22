@@ -568,6 +568,11 @@ func mark(all_matches []Match, post_processors []PostProcessorFunc, group_proces
 		gd := make(map[string]string, len(m.Groups))
 		for idx, g := range m.Groups {
 			if idx > 0 && g.IsNamed {
+				if len(g.Captures) == 0 {
+					// the group did not participate in the match
+					gd[g.Name] = ""
+					continue
+				}
 				c := g.LastCapture()
 				if s, e := c.Byte_Offsets.Start, c.Byte_Offsets.End; s > -1 && e > -1 {
 					s = max(s, match_start)
@@ -584,6 +589,10 @@ func mark(all_matches []Match, post_processors []PostProcessorFunc, group_proces
 			gd2[k] = v
 		}
 		if opts.Type == "regex" && len(m.Groups) > 1 && !m.HasNamedGroups() {
+			if len(m.Groups[1].Captures) == 0 {
+				// only the group is to be matched and it did not participate
+				continue
+			}
 			cp := m.Groups[1].LastCapture()
 			ms, me := cp.Byte_Offsets.Start, cp.Byte_Offsets.End
 			match_start = max(match_start, ms)
