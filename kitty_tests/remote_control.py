@@ -745,6 +745,44 @@ class TestRemoteControl(BaseTest):
                 boss.active_tab.set_enabled_layouts.assert_called_once_with(['stack'])
                 self.ae(options.enabled_layouts, ['stack'] if configured else ['tall'])
 
+    def test_set_enabled_layouts_parsing(self):
+        from kitty.boss import Boss as KittyBoss
+        from kitty.layout.interface import all_layouts
+        from kitty.rc.base import UnknownLayout
+
+        cmd = command_for_name('set-enabled-layouts')
+        all_names = sorted(all_layouts)
+
+        def from_kitten(*layouts: str) -> list[str]:
+            # kitten @ sends the layouts as they were typed
+            boss = Mock(active_tab=Mock())
+            cmd.response_from_kitty(boss, None, PayloadGetter(cmd, {'layouts': list(layouts)}))
+            return boss.active_tab.set_enabled_layouts.call_args.args[0]
+
+        def from_mapping(*layouts: str) -> list[str]:
+            boss = Mock(active_tab=Mock())
+            KittyBoss.call_remote_control(boss, None, ('set-enabled-layouts',) + layouts)
+            return boss.active_tab.set_enabled_layouts.call_args.args[0]
+
+        for layouts, expected in {
+            ('tall:bias=70', 'stack'): ['tall:bias=70', 'stack'],
+            ('splits:split_axis=horizontal',): ['splits:split_axis=horizontal'],
+            ('tall,stack', 'grid'): ['tall', 'stack', 'grid'],
+            ('Tall', 'STACK'): ['tall', 'stack'],
+            ('tall', 'tall'): ['tall'],
+            ('*',): all_names,
+            ('all',): all_names,
+        }.items():
+            with self.subTest(layouts=layouts):
+                self.ae(from_kitten(*layouts), expected)
+                self.ae(from_mapping(*layouts), expected)
+
+        boss = Mock(active_tab=Mock())
+        for layouts in (['tall', 'nope'], ['tall,nope'], ['nope:bias=70']):
+            with self.subTest(layouts=layouts), self.assertRaisesRegex(UnknownLayout, 'The window layout nope'):
+                cmd.response_from_kitty(boss, None, PayloadGetter(cmd, {'layouts': layouts}))
+        boss.active_tab.set_enabled_layouts.assert_not_called()
+
     def test_ls_self_and_output_format(self):
         from kitty.boss import Boss as KittyBoss
 
@@ -1007,6 +1045,36 @@ class TestRemoteControl(BaseTest):
         self.assertTrue(sid)
         self.ae(chunked, [(sid, b'x' * 1024), (sid, b'x' * 476), (sid, b'')])
         self.ae(payloads('x' * 1500), [('', b'x' * 1024), ('', b'x' * 476)])
+
+    def test_new_window_options(self):
+        from kitty.rc.base import parse_subcommand_cli
+        from kitty.remote_control import parse_rc_args
+
+        cmd = command_for_name('new-window')
+
+        def launched(payload: dict[str, Any]) -> tuple[Any, ...]:
+            calls = []
+            with patch('kitty.rc.launch.do_launch', lambda boss, opts, args, **kw: calls.append((opts, args))):
+                cmd.response_from_kitty(Mock(active_tab=None), None, PayloadGetter(cmd, payload))
+            opts, args = calls[0]
+            return opts.type, opts.window_title, opts.tab_title, opts.cwd, args
+
+        def from_mapping(*args: str) -> dict[str, Any]:
+            opts, items = parse_subcommand_cli(cmd, ['new-window'] + list(args))
+            return cast(dict[str, Any], cmd.message_to_kitty(parse_rc_args([])[0], opts, items))
+
+        # what kitten @ new-window sends
+        self.ae(launched({'args': ['mutt'], 'title': 'Email', 'window_type': 'kitty'}), ('window', 'Email', None, None, ['mutt']))
+        self.ae(
+            launched({'args': [], 'title': 'W', 'cwd': '/tmp', 'window_type': 'kitty', 'new_tab': True, 'tab_title': 'T'}),
+            ('tab', 'W', 'T', '/tmp', []),
+        )
+        self.ae(launched({'window_type': 'os'}), ('os-window', None, None, None, []))
+        self.ae(launched({'window_type': 'os', 'new_tab': True}), ('tab', None, None, None, []))
+        # remote_control mappings
+        self.ae(launched(from_mapping('--title', 'Email', 'mutt')), ('window', 'Email', None, None, ['mutt']))
+        self.ae(launched(from_mapping('--new-tab', '--tab-title', 'T', '--title', 'W')), ('tab', 'W', 'T', None, []))
+        self.ae(launched(from_mapping('--window-type', 'os')), ('os-window', None, None, None, []))
 
     def test_set_colors_transparent_background_colors(self):
         from kitty.fast_data_types import Color

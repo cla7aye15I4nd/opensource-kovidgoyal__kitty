@@ -416,6 +416,10 @@ Detailed list of changes
   still being applied to mouse events, such as scrolling, in the unfocused
   kitty window (:iss:`11113`)
 
+- IBus: Fix a key release forwarded by the input method being treated as a
+  second key press, which, for example, caused one forwarded :kbd:`Backspace` to
+  erase two characters (:iss:`11180`)
+
 - Wayland/X11: Fix programs dragging data into kitty not being told the
   correct result of the drop, and dropping files into programs such as the
   dnd kitten failing silently on X11 (:iss:`10944`)
@@ -611,6 +615,112 @@ Detailed list of changes
 - icat kitten: Fix an image slightly wider than its :option:`kitty +kitten icat
   --place` rectangle sometimes being drawn at the current cursor position, or
   followed by an extra newline, when aligned to the right or center
+
+- Custom shaders: The ``bloom``, ``crt``, ``crt-blue``, ``tft`` and ``negative``
+  shaders no longer redraw the screen every 50 ms while kitty is idle, as they
+  are static effects (:pull:`11177`)
+
+- diff kitten: Fix searching backwards and searching with a regular expression
+  not working, all searches were forward searches for plain text
+
+- Fix ``map`` and :opt:`kitten-diff.syntax_aliases` in the config files of
+  kittens, such as the :doc:`diff </kittens/diff>` kitten, not accepting tabs
+  between their parts (:pull:`11178`)
+
+- themes and choose-fonts kittens: Fix non-ASCII characters, such as the
+  ``é`` in Rosé Pine, being garbled when they are highlighted as part of a
+  search match (:pull:`11179`)
+
+- themes and choose-fonts kittens: Fix the highlight color of a search match
+  sometimes spilling over past the end of a long name that is truncated
+
+- choose-fonts kitten: Fix clicking on a family name in the list not selecting
+  it
+
+- :code:`kitten @ new-window`: Fix the :option:`kitten @ new-window --new-tab`,
+  :option:`kitten @ new-window --window-type` and
+  :option:`kitten @ new-window --title` options being ignored (:pull:`11185`)
+
+- :code:`kitten @ set-enabled-layouts`: Fix layouts with options, such as
+  ``tall:bias=70``, ``all``, comma separated lists and names with upper case
+  letters being rejected, even though they work in :opt:`enabled_layouts` and
+  :ac:`remote_control` mappings (:pull:`11187`)
+
+- Fix changing the enabled layouts, via :code:`kitten @ set-enabled-layouts` or
+  reloading the config, switching away from the current layout when it is only
+  enabled with options, such as ``tall:bias=70``
+
+- diff kitten: Fix two removed files with the same contents both being shown
+  as renamed to the same added file, instead of one of them being shown as
+  removed. A file with the same name is now preferred when picking which one
+  was renamed (:pull:`11186`)
+
+- Fix :code:`globinclude` in the config files of kittens, such as
+  :file:`diff.conf`, not matching the same files as in :file:`kitty.conf`, most
+  notably, ``**`` only matched a single directory instead of any number of them
+  (:pull:`11184`)
+
+- Fix using an absolute path with :code:`globinclude` in :file:`kitty.conf`
+  causing an error
+
+- Fix :ac:`toggle_layout` not switching back to the previous layout when the
+  name used differs in case from the enabled layout or omits some or all of its
+  options (:pull:`11192`)
+
+- Fix switching to the already active layout, for example with
+  :ac:`goto_layout`, causing the previously used layout to be forgotten, so that
+  :ac:`last_used_layout` and :ac:`toggle_layout` then did nothing
+
+- kitten @: Ignore trailing whitespace in passwords read from a file descriptor
+  with :option:`kitten @ --password-file`, as is done for files and STDIN, so
+  that, for example, ``--password-file fd:3 3<<<"$password"`` works
+  (:pull:`11173`)
+
+- kitten @: Fix passwords read from a file or STDIN with Windows line endings
+  not working, because the trailing carriage return was not removed
+
+- Fix the responses to DECRQSS queries for DECSACE and DECSCUSR not restoring
+  the setting when sent back. The rectangle extent was reported as ``1*x``,
+  which means the stream extent, and a blinking block cursor as ``0 q``, which
+  resets the cursor to the configured shape (:pull:`11190`)
+
+- Fix the CUU and CPL escape codes not stopping at the top margin of the
+  scroll region when the cursor starts below the region, and CUD and CNL not
+  stopping at the bottom margin when it starts above it, as xterm does
+  (:pull:`11191`)
+
+- Fix the VPR escape code stopping at the bottom margin of the scroll region
+  when not in origin mode, unlike in xterm
+
+- diff kitten: Fix selecting text with the mouse not copying it to the
+  clipboard when :opt:`copy_on_select` is set to ``yes``, and copy it to the
+  primary selection as well as the clipboard, as kitty does (:pull:`11193`)
+
+- diff kitten: Fix the changed part of a line not being highlighted when the
+  added or removed text is the same as the text next to it, as when ``x = 1``
+  is changed to ``x = 1 1``, or when a non-ASCII character is changed into
+  another one, as when ``café`` is changed to ``cafè`` (:pull:`11189`)
+
+- diff kitten: Fix a character not being highlighted when :opt:`kitten-diff.word_regex`
+  matches pieces of a line that touch each other
+
+- diff kitten: Fix nothing being highlighted in a changed line when only the
+  text between words, such as the whitespace, is changed and
+  :opt:`kitten-diff.word_diff_mode` is ``words``
+
+- diff kitten: Fix nothing being highlighted when the change is to only part of
+  a character made of multiple code points, such as the skin tone of an emoji or
+  a combining accent
+
+- diff kitten: Fix highlighted whitespace not being shown as highlighted when it
+  follows other whitespace
+
+- ssh kitten and kittens that run a shell: Fix :opt:`shell_integration` values
+  separated by tabs or more than one space being ignored, a single invalid
+  value causing all the others to be ignored, and the value from
+  :file:`kitty.conf` being used without being parsed. These could turn on shell
+  integration, or modification of the shell rc files, that had been turned off
+  (:pull:`11194`)
 
 
 0.51.1 [2026-11-23]

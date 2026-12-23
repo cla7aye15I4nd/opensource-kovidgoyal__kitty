@@ -5306,12 +5306,19 @@ screen_cursor_forward(Screen *self, unsigned int count /*=1*/) {
 
 void
 screen_cursor_up(Screen *self, unsigned int count /*=1*/, bool do_carriage_return /*=false*/, int move_direction /*=-1*/) {
-    bool in_margins = cursor_within_margins(self);
+    // The cursor stops at the margin it moves towards, or at the edge of the
+    // screen if it is already beyond that margin
+    unsigned int y = self->cursor->y;
     if (count == 0) count = 1;
-    if (move_direction < 0 && count > self->cursor->y) self->cursor->y = 0;
-    else self->cursor->y += move_direction * count;
+    if (move_direction < 0) {
+        unsigned int top = y >= self->margin_top ? self->margin_top : 0;
+        self->cursor->y = count < y - top ? y - count : top;
+    } else {
+        unsigned int bottom = y <= self->margin_bottom ? self->margin_bottom : self->lines - 1;
+        self->cursor->y = count < bottom - y ? y + count : bottom;
+    }
     if (do_carriage_return) self->cursor->x = 0;
-    screen_ensure_bounds(self, true, in_margins);
+    screen_ensure_bounds(self, false, false);
 }
 
 void
@@ -5322,6 +5329,14 @@ screen_cursor_up1(Screen *self, unsigned int count /*=1*/) {
 void
 screen_cursor_down(Screen *self, unsigned int count /*=1*/) {
     screen_cursor_up(self, count, false, 1);
+}
+
+void
+screen_vertical_position_relative(Screen *self, unsigned int count /*=1*/) {
+    // VPR, unlike CUD, is only limited by the bottom margin in origin mode
+    if (count == 0) count = 1;
+    self->cursor->y += MIN(count, self->lines);
+    screen_ensure_bounds(self, false, true);
 }
 
 void
@@ -6781,7 +6796,7 @@ screen_request_capabilities(Screen *self, char c, const char *query) {
                     case NO_CURSOR_SHAPE:
                     case CURSOR_HOLLOW:
                     case NUM_OF_CURSOR_SHAPES: shape = 1; break;
-                    case CURSOR_BLOCK: shape = self->cursor->non_blinking ? 2 : 0; break;
+                    case CURSOR_BLOCK: shape = self->cursor->non_blinking ? 2 : 1; break;
                     case CURSOR_UNDERLINE: shape = self->cursor->non_blinking ? 4 : 3; break;
                     case CURSOR_BEAM: shape = self->cursor->non_blinking ? 6 : 5; break;
                 }
@@ -6794,7 +6809,7 @@ screen_request_capabilities(Screen *self, char c, const char *query) {
             } else if (strcmp("r", query) == 0) { // DECSTBM
                 shape = snprintf(buf, sizeof(buf), "1$r%u;%ur", self->margin_top + 1, self->margin_bottom + 1);
             } else if (strcmp("*x", query) == 0) { // DECSACE
-                shape = snprintf(buf, sizeof(buf), "1$r%d*x", self->modes.mDECSACE ? 1 : 0);
+                shape = snprintf(buf, sizeof(buf), "1$r%d*x", self->modes.mDECSACE ? 2 : 0);
             } else {
                 shape = snprintf(buf, sizeof(buf), "0$r");
             }
