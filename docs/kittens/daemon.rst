@@ -12,55 +12,38 @@ Persistent windows, no multiplexer needed
 Quick start
 --------------
 
-On this computer
-^^^^^^^^^^^^^^^^^^^
+There is nothing to install or configure. Run:
 
-Add this to :file:`kitty.conf` and reload it by pressing
-:sc:`reload_config_file`::
+.. code-block:: sh
 
-    # Give a name to a domain on this computer
+    # On this computer
+    kitty --connect local:
+    # On another computer, over SSH
+    kitty --connect ssh://me@example.com
+
+A kitty window opens, with a shell in it. Run something, quit kitty, then run the
+same command again: everything is back and still running.
+
+The programs are run in a *domain*, identified by its :ref:`address
+<domain_addresses>`. A small background process, the *daemon* of the domain, is
+started when it is needed and exits once all the programs in it have ended. For
+other computers, see :ref:`domain_ssh`.
+
+To give domains short names and open them without quitting kitty, add the
+following to :file:`kitty.conf`:
+
+.. code-block:: conf
+
     domain work local:work
-    # Open the windows in it, or a shell if there are none
+    domain server ssh://me@example.com
+    # Open the windows in a domain, or a shell if there are none
     map f1 connect_domain work
+    map f2 connect_domain server
     # Open new windows and tabs in the same domain and directory as the current window
     map kitty_mod+enter new_window_with_cwd
     map kitty_mod+t new_tab_with_cwd
 
-#. Press :kbd:`F1`. A new OS window opens, with a shell running in the domain.
-#. Open some more windows and tabs in it, using the shortcuts above, and run
-   something in them.
-#. Quit kitty.
-#. Start kitty again and press :kbd:`F1`. Everything is back and still running.
-
-To get the windows back right when starting kitty, instead of pressing
-:kbd:`F1`, run::
-
-    kitty --resume
-
-The programs are run in a *domain*, here one named ``work``. There is nothing to
-install or start. A small background process, the *daemon* of the domain, is
-started when it is needed and exits once all the programs in it have ended.
-
-
-On another computer, over SSH
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-
-It is just the same, only the address of the domain is different::
-
-    domain server ssh://me@example.com
-    map f2 connect_domain server
-
-#. Press :kbd:`F2` and log in, if needed. A new OS window opens, with a shell
-   running on the server.
-#. Open some more windows and tabs in it. They are all on the server and you do
-   not have to log in again.
-#. Close your laptop, change networks, or quit kitty. The programs on the server
-   keep running.
-#. If kitty is still running, it connects again on its own, or asks you to press
-   :kbd:`Enter` if you have to log in. Otherwise, start it and press :kbd:`F2`.
-
-You do not have to install anything on the server, see :ref:`domain_ssh` for how
-it works.
+The names work on the command line too, as in ``kitty --connect work``.
 
 
 Why not use a terminal multiplexer?
@@ -88,9 +71,7 @@ of what is on the screen, so that it can be restored later.
 * **Updates without restarts**: programs keep running when kitty, including the
   daemon, :ref:`is updated <domain_managing>`.
 
-What a multiplexer can do that domains cannot is work in other terminals.
-Domains need kitty, on the computer you are sitting at, and computers running
-Linux or macOS for the programs. As with a multiplexer, programs do not survive
+As with a multiplexer, programs do not survive
 a restart of the computer they are running on, but :ref:`session files
 <domain_session_files>` can run them again.
 
@@ -101,12 +82,17 @@ Running programs in a domain
 kitty never uses domains unless you ask it to. There are several ways to do
 that:
 
+:option:`kitty --connect`
+    Starts kitty :ref:`connected to a domain <domain_connect_cli>`.
+
 :ac:`connect_domain`
     Opens the windows in a domain, or a shell if nothing is running in it.
 
 :option:`launch --domain`
     Runs any program in a domain. The window can be anywhere, including next to
-    windows that are not in the domain::
+    windows that are not in the domain:
+
+    .. code-block:: conf
 
         # Open a new window running the shell in the domain named work
         map f3 launch --domain=work
@@ -150,7 +136,9 @@ A domain is identified by its address, which is one of:
 
 Use the :opt:`domain` option in :file:`kitty.conf` to give an address a short
 name, that you can then use instead of it everywhere, including on the command
-line::
+line:
+
+.. code-block:: conf
 
     domain work local:my-work-projects
 
@@ -169,53 +157,90 @@ From a running kitty
 The :ac:`connect_domain` action opens a window for every program in the domain
 that is not already open in this kitty. The windows are created in new OS
 windows and have the same tabs, layouts, sizes and titles they had when last
-used. Without arguments, you choose from a list of what is running::
+used. Without arguments, you choose from a list of what is running:
+
+.. code-block:: conf
 
     map f5 connect_domain
 
 
-.. _domain_resume:
+.. _domain_connect_cli:
 
 When starting kitty
 ^^^^^^^^^^^^^^^^^^^^^^
 
-Use :option:`kitty --resume`, to start kitty with the windows from your domains
+Use :option:`kitty --connect`, to start kitty with the windows from your domains
 instead of a new window:
 
 .. code-block:: sh
 
     # Whatever is running and not being used by another kitty
-    kitty --resume
-    # Only the domain named work
-    kitty --resume work
-    # Only the group named mail in it
-    kitty --resume work mail
+    kitty --connect
+    # The domain named work
+    kitty --connect work
+    # The group named mail in it
+    kitty --connect work mail
 
 Any other options must come before the name of the domain.
 
+When you name a domain, this does the same as :ac:`connect_domain`: the windows
+of the running programs are opened, and if there are none, a shell is started.
+Windows that are being used by another kitty are opened :ref:`read-only
+<domain_read_only>`, unless you use :option:`kitty --take-control`. If the domain
+cannot be connected to, you can choose to retry or to start kitty normally.
+
 Without a name:
 
-* If there is a single :ref:`group <domain_groups>` to resume, its windows are
-  opened.
+* If there is a single :ref:`group <domain_groups>` to connect to, its windows
+  are opened.
 * If there are more, or there are programs left running on :ref:`other computers
   <domain_ssh>`, you choose from a list.
 * If there are none, kitty starts normally. So you can always start kitty this
   way, for example, from your desktop.
 
-When you name a domain that has nothing running in it, you can choose to retry
-or to start kitty normally. Unlike :ac:`connect_domain`, resuming never starts
-programs in a domain. The :opt:`startup_session` and :option:`kitty --directory`
-are used only when kitty starts normally.
+Use :option:`kitty --connect-type` to change this behavior:
 
-If the only group in the domain is being used by another kitty, you are asked if
-you want to take control of it. To not be asked, use :option:`kitty
---take-control` or :option:`kitty --read-only`, see :ref:`domain_read_only`.
+``auto``
+    The default, described above.
+
+``resume-only``
+    Never start programs. If nothing is running in the domain you name, you can
+    choose to retry or to start kitty normally.
+
+``start-only``
+    Start a new shell in the domain, without opening the windows of the programs
+    already running in it. A name is required. If the group is being used by
+    another kitty, you are asked before taking control of it.
+
+.. _domain_connect_session:
+
+To set up a project the first time and get it back afterwards, combine a domain
+with a :doc:`session file </sessions>`:
+
+.. code-block:: sh
+
+    kitty --session project.session --connect server
+
+If nothing is running in the domain, or in the group you name, the windows of the
+session are created in it, instead of a single shell. Otherwise, the session is
+ignored, even if it was changed or some of its windows have been closed since.
+With ``start-only`` it is always used.
+
+All the windows are in the domain, except those for which the file says
+otherwise, with the ``domain`` keyword or :option:`launch --domain`. Use
+``launch --domain=!`` for a window on this computer. For domains on other
+computers, the programs and :option:`launch --cwd` are those of that computer
+and ``cd`` has no effect.
+
+Without the name of a domain, the session is used only when kitty starts
+normally, and is not run in a domain. The :opt:`startup_session` is likewise
+used only when kitty starts normally.
 
 If :opt:`restore_session_after_logout` restores windows, that is done first, and
-then whatever is still not open is resumed. With :option:`kitty
---single-instance`, the windows are opened in the already running kitty. Groups
-that are already open in it are not considered, unless you name their domain, in
-which case the open windows are focused.
+then whatever is still not open is connected to. With :option:`kitty
+--single-instance`, the windows are opened in the already running kitty. Without
+a name, groups that are already open in it are not considered. When you name
+their domain, the open windows are focused.
 
 
 .. _domain_closing:
@@ -271,7 +296,9 @@ Domains on other computers
 
 Programs can be run in domains on any Linux or macOS computer you can connect to
 with :program:`ssh`. Everything after the first space in the address is passed
-to :program:`ssh`, for example::
+to :program:`ssh`, for example:
+
+.. code-block:: conf
 
     domain server ssh://me@example.com
     domain project ssh://example.com:2222/project -J jumphost -o Compression=yes
@@ -311,7 +338,7 @@ Environment and working directory
     :option:`launch --cwd`, is also one on the other computer.
 
 kitty remembers the domains in which it left programs running. They are in the
-lists shown by :ac:`connect_domain` and :ref:`kitty --resume <domain_resume>`,
+lists shown by :ac:`connect_domain` and :option:`kitty --connect`,
 but are only connected to when you choose them. If one of them no longer exists,
 use ``kitten domain forget``.
 
@@ -330,10 +357,15 @@ Using several kitty instances
 
 The windows in a domain can be open in any number of kitty instances, for
 example, on your desktop and your laptop. One of them has control, the others
-can watch. When you connect to windows that are being used by another kitty, you
-are asked if you want to take control or only view them. To not be asked, use::
+can watch. When you connect to windows that are being used by another kitty, they
+are read-only. Press any key in one of them, or use :ac:`take_control`, to take
+control. To choose when connecting, use:
 
+.. code-block:: conf
+
+    # Take control, even if another kitty is using the windows
     map f6 connect_domain --take-control work
+    # Only look, even if no other kitty is using them
     map f7 connect_domain --read-only work
 
 When another kitty takes control, your windows become read-only. To take it
@@ -364,7 +396,9 @@ from and take control of every group separately, for example, to use one for
 mail and another for a project. Compared to using several domains, they share
 the same daemon and, for other computers, the same connection.
 
-To create a group, connect to it::
+To create a group, connect to it:
+
+.. code-block:: conf
 
     map f8 connect_domain work mail
     map f9 connect_domain work project
@@ -401,7 +435,9 @@ If the windows are being used by another kitty, they are :ref:`read-only
 
 In session files you write yourself, use the ``domain`` keyword to run the
 programs in a tab in a domain, optionally followed by the name of a :ref:`group
-<domain_groups>`::
+<domain_groups>`:
+
+.. code-block:: session
 
     new_tab mail
     domain work mail
@@ -409,7 +445,7 @@ programs in a tab in a domain, optionally followed by the name of a :ref:`group
     launch
 
 This always runs new programs. To get back the windows of a domain, use
-:ac:`connect_domain` or :ref:`kitty --resume <domain_resume>`.
+:ac:`connect_domain` or :option:`kitty --connect`.
 
 
 .. _domain_recipes:
@@ -420,19 +456,14 @@ Recipes
 Always use a domain
 ^^^^^^^^^^^^^^^^^^^^^^
 
-To never lose anything when kitty quits, start kitty with ``kitty --resume`` and
-have it create its first window in a domain, when there is nothing to resume. In
-:file:`kitty.conf`::
+To never lose anything when kitty quits, start kitty with ``kitty --connect
+local:`` and in :file:`kitty.conf` add:
 
-    startup_session domain.kitty-session
+.. code-block:: conf
+
     map kitty_mod+enter new_window_with_cwd
     map kitty_mod+t new_tab_with_cwd
     map kitty_mod+n new_os_window_with_cwd
-
-and in :file:`domain.kitty-session`, in the same directory::
-
-    domain local:
-    launch
 
 
 Run something long, then go home
@@ -440,7 +471,9 @@ Run something long, then go home
 
 This runs a command on the server and, because of :option:`launch --hold`, keeps
 the window open with a shell in it once the command is done, so that you can see
-its output::
+its output:
+
+.. code-block:: conf
 
     map f10 launch --domain=server --cwd=~/project --hold make release
 
@@ -451,7 +484,9 @@ Tell which windows are in a domain
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 Show the domain of the active window in the tab bar, using
-:opt:`tab_title_template`::
+:opt:`tab_title_template`:
+
+.. code-block:: conf
 
     tab_title_template "{title}{' @' + domain if domain else ''}"
 

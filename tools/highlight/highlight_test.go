@@ -5,6 +5,7 @@ package highlight
 import (
 	"errors"
 	"fmt"
+	"os"
 	"regexp"
 	"strings"
 	"sync"
@@ -73,12 +74,17 @@ func TestTokenTypeForCapture(t *testing.T) {
 
 func TestLanguageDetection(t *testing.T) {
 	aliases := map[string]string{"pyj": "py", "xyz": "golang"}
+	t.Setenv("KITTY_CONFIG_DIRECTORY", "/custom/dir")
 	for path, expected := range map[string]string{
 		"a.py": "python", "dir/b.GO": "go", "Makefile": "make", "x.pyj": "python", "x.xyz": "go",
 		".gitignore": "gitignore", "notes.txt": "", "CMakeLists.txt": "cmake", "README": "",
 		"foo.service": "desktop", "x/foo.Timer": "desktop", "a.network": "desktop",
 		"/etc/systemd/system/foo.service.d/override.conf": "desktop", "foo.socket.d/x.conf": "desktop",
 		"/etc/systemd/journald.conf": "desktop", "/etc/systemd/journald.conf.d/x.conf": "desktop",
+		"kitty.conf": "kitty", "x/current-theme.conf": "kitty", "dark-theme.auto.conf": "kitty",
+		"/home/u/.config/kitty/pager.conf": "kitty", "/home/u/.config/kitty/themes/a.conf": "kitty",
+		"a.kitty-session": "kitty-session", "x/b.kitty_session": "kitty-session", "c.Session": "kitty-session",
+		"/custom/dir/a.conf": "kitty", "/other/a.conf": "hyprlang", "/home/u/.config/kitty/a.py": "python",
 	} {
 		e := language_for_path(path, "", aliases)
 		actual := ""
@@ -92,7 +98,7 @@ func TestLanguageDetection(t *testing.T) {
 	if e := language_for_path("script", "#!/usr/bin/env python3\nprint(1)", nil); e == nil || e.Name != "python" {
 		t.Fatalf("shebang detection failed: %v", e)
 	}
-	for _, name := range []string{"py", "python", "go", "sh", "js"} {
+	for _, name := range []string{"py", "python", "go", "sh", "js", "kitty", "session"} {
 		if !HasLexer(name) {
 			t.Fatalf("no lexer for %s", name)
 		}
@@ -152,6 +158,134 @@ func TestHighlightFile(t *testing.T) {
 	srd.syntax = ""
 	if _, err = h.HighlightFile("a.unknown", srd); !errors.Is(err, ErrNoLexer) {
 		t.Fatalf("unexpected error for an unknown language: %v", err)
+	}
+}
+
+// The tokens, other than plain text, as strings, after checking that they
+// cover all of the text
+func describe_tokens(t *testing.T, src string, tokens []token) (ans []string) {
+	t.Helper()
+	pos := uint32(0)
+	for _, x := range tokens {
+		if x.start != pos || x.end <= x.start {
+			t.Fatalf("the tokens are not contiguous at %d: %#v", pos, x)
+		}
+		pos = x.end
+		if x.tt != Text {
+			ans = append(ans, fmt.Sprintf("%d %s", x.tt, src[x.start:x.end]))
+		}
+	}
+	if pos != uint32(len(src)) {
+		t.Fatalf("the tokens end at %d not %d", pos, len(src))
+	}
+	return
+}
+
+func TestKittyConfTokens(t *testing.T) {
+	src := strings.Join([]string{
+		"# a comment", "font_size 11.5", "  background #1d1f21", "remember_window_size no",
+		"map --when-focus-on 'title:a b' --bad ctrl+a>b launch --type=tab",
+		"mouse_map left click ungrabbed mouse_handle_click link", "include themes/a.conf",
+		"symbol_map U+E0A0 Some Font", "domain box ssh://host -p 22", "font_family Fira",
+		"    \\ Code", "scrollback_lines 2000\r", "", "map f1",
+	}, "\n")
+	actual := describe_tokens(t, src, tokenize_kitty_conf(src))
+	var expected []string
+	e := func(tt TokenType, text string) { expected = append(expected, fmt.Sprintf("%d %s", tt, text)) }
+	e(CommentSingle, "# a comment")
+	e(NameVariable, "font_size")
+	e(LiteralNumberFloat, "11.5")
+	e(NameVariable, "background")
+	e(LiteralString, "#1d1f21")
+	e(NameVariable, "remember_window_size")
+	e(LiteralNumberBin, "no")
+	e(KeywordDeclaration, "map")
+	e(Name, "--when-focus-on")
+	e(LiteralString, "'title:a b'")
+	e(Error, "--bad")
+	e(Literal, "ctrl+a>b")
+	e(NameFunction, "launch")
+	e(LiteralString, "--type=tab")
+	e(KeywordDeclaration, "mouse_map")
+	e(LiteralString, "left")
+	e(NameVariable, "click")
+	e(LiteralString, "ungrabbed")
+	e(NameFunction, "mouse_handle_click")
+	e(LiteralString, "link")
+	e(CommentPreproc, "include")
+	e(NameNamespace, "themes/a.conf")
+	e(KeywordDeclaration, "symbol_map")
+	e(LiteralString, "U+E0A0")
+	e(Literal, "Some Font")
+	e(KeywordDeclaration, "domain")
+	e(NameLabel, "box")
+	e(NameNamespace, "ssh://host")
+	e(LiteralString, "-p 22")
+	e(NameVariable, "font_family")
+	e(LiteralString, "Fira")
+	e(LiteralString, " Code")
+	e(NameVariable, "scrollback_lines")
+	e(LiteralNumberInteger, "2000")
+	e(KeywordDeclaration, "map")
+	e(Literal, "f1")
+	if a, b := strings.Join(actual, "\n"), strings.Join(expected, "\n"); a != b {
+		t.Fatalf("unexpected tokens:\n%s\n\nexpected:\n%s", a, b)
+	}
+}
+
+func TestKittySessionTokens(t *testing.T) {
+	src := strings.Join([]string{
+		"# a comment", "new_tab My tab", "  cd ~/a b", "os_window_size 80c 24c\r",
+		`launch 'kitty-unserialize-data={"id": 1}' --hold --title "a \"b\" c" --env=A=1 --bad -- vim -R`,
+		`launch --type tab $'a\'b' x`, "launch", "bogus 1",
+	}, "\n")
+	actual := describe_tokens(t, src, tokenize_kitty_session(src))
+	var expected []string
+	e := func(tt TokenType, text string) { expected = append(expected, fmt.Sprintf("%d %s", tt, text)) }
+	e(CommentSingle, "# a comment")
+	e(KeywordDeclaration, "new_tab")
+	e(LiteralString, "My tab")
+	e(KeywordDeclaration, "cd")
+	e(NameNamespace, "~/a b")
+	e(KeywordDeclaration, "os_window_size")
+	e(LiteralString, "80c 24c")
+	e(KeywordDeclaration, "launch")
+	e(CommentSpecial, `'kitty-unserialize-data={"id": 1}'`)
+	e(Name, "--hold")
+	e(Name, "--title")
+	e(LiteralString, `"a \"b\" c"`)
+	e(Name, "--env")
+	e(LiteralString, "A=1")
+	e(Error, "--bad")
+	e(Punctuation, "--")
+	e(NameFunction, "vim")
+	e(LiteralString, "-R")
+	e(KeywordDeclaration, "launch")
+	e(Name, "--type")
+	e(LiteralString, "tab")
+	e(NameFunction, `$'a\'b'`)
+	e(LiteralString, "x")
+	e(KeywordDeclaration, "launch")
+	e(Error, "bogus")
+	if a, b := strings.Join(actual, "\n"), strings.Join(expected, "\n"); a != b {
+		t.Fatalf("unexpected tokens:\n%s\n\nexpected:\n%s", a, b)
+	}
+}
+
+// The commands of session files are all highlighted
+func TestKittySessionCommands(t *testing.T) {
+	raw, err := os.ReadFile("../../kitty/session.py")
+	if err != nil {
+		t.Fatal(err)
+	}
+	matches := regexp.MustCompile(`cmd == '([a-z_]+)'`).FindAllStringSubmatch(string(raw), -1)
+	if len(matches) < 10 {
+		t.Fatalf("too few commands found: %d", len(matches))
+	}
+	for _, m := range matches {
+		if tokens := tokenize_kitty_session(m[1]); tokens[0].tt == Error {
+			t.Fatalf("the command %s is not highlighted", m[1])
+		}
 	}
 }
 

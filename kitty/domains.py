@@ -259,6 +259,8 @@ class Domain:
         self.login_window_id = 0
         # What is running in it, as far as is known, used only if it is on another computer
         self.program_uids: set[str] = set()
+        # Those that ended since the list of programs was requested, which can still include them
+        self.ended_uids: set[str] = set()
         # The programs of windows that were closed, to be ended once connected again
         self.uids_to_kill: set[str] = set()
         self.children: list[DomainChild] = []
@@ -266,6 +268,8 @@ class Domain:
         self.users: set[object] = set()
         self.peer_id = 0
         self.connecting = False
+        # Whether the current attempt to connect cannot ask the user anything
+        self.is_attempt_automatic = False
         self.last_request_id = 0
         self.waiting: dict[int, Callback] = {}
         self.queue: list[QueuedRequest] = []
@@ -316,7 +320,10 @@ class Domain:
     # Connecting {{{
     def connect(self) -> None:
         if self.connecting:
-            return
+            if self.is_automatic or not self.is_attempt_automatic:
+                return
+            # It fails if the user is needed, so it is replaced now that they want to connect
+            self.abandon_attempt()
         self.connecting = True
         if self.is_remote:
             self.connect_to_other_computer()
@@ -330,7 +337,15 @@ class Domain:
         self.start_timer = add_timer(partial(self.starting_failed, 'Timed out waiting for the daemon to start'), START_TIMEOUT, False)
         get_boss().monitor_pid(p.pid, partial(self.on_started, p, self.start_timer))
 
+    def abandon_attempt(self) -> None:
+        # The connector then exits, as closing the connection and its prompt tells it to
+        if self.peer_id:
+            close_connection_to_domain(self.peer_id)
+            self.peer_id = 0
+        self.waiting = {k: v for k, v in self.waiting.items() if v != self.on_hello}
+
     def connect_to_other_computer(self) -> None:
+        self.is_attempt_automatic = self.is_automatic
         ours, theirs = socket.socketpair()
         prompt, theirs_for_prompt = socket.socketpair()
         with ours, theirs, prompt, theirs_for_prompt:
@@ -447,6 +462,7 @@ class Domain:
         self.retry_delay = MIN_RETRY_DELAY
         self.close_prompt()
         if self.is_remote:
+            self.ended_uids.clear()
             self.request('list', {}, self.on_list_of_programs)
             for c in self.children:
                 c.on_connected()
@@ -589,14 +605,16 @@ class Domain:
     def on_list_of_programs(self, result: Result, err: DomainError | None) -> None:
         if err is None:
             groups = cast(list[dict[str, list[dict[str, str]]]], result.get('groups') or [])
-            self.program_uids = {w['uid'] for s in groups for w in s['windows']}
+            self.program_uids = {w['uid'] for s in groups for w in s['windows']} - self.ended_uids
             self.update_remembered()
 
     def program_started(self, uid: str) -> None:
+        self.ended_uids.discard(uid)
         self.program_uids.add(uid)
         self.update_remembered()
 
     def program_ended(self, uid: str) -> None:
+        self.ended_uids.add(uid)
         self.program_uids.discard(uid)
         self.update_remembered()
 
@@ -903,7 +921,9 @@ class DomainChild(BaseChild):
         # The state of the screen that is received after attaching is for a
         # screen of the size at that time. It might not have been parsed yet.
         send_state = monotonic() < self.state_sent_at + self.state_parse_time
-        self.domain.request('resize', {'uid': self.uid, 'size': self.window_size, 'send_state': send_state})
+        # resizing a window is not a reason to ask the user for a password
+        with self.domain.without_user():
+            self.domain.request('resize', {'uid': self.uid, 'size': self.window_size, 'send_state': send_state})
 
     def mark_terminal_ready(self) -> None:
         if self.command is None or self.state is not State.not_started:

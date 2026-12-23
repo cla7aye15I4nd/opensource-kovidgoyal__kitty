@@ -121,6 +121,7 @@ from .fast_data_types import (
     get_os_window_title,
     get_tab_being_dragged,
     get_window_being_dragged,
+    glfw_get_monitor_geometry,
     glfw_get_monitor_workarea,
     global_font_size,
     grab_keyboard,
@@ -166,7 +167,7 @@ from .layout.base import set_layout_options
 from .notifications import NotificationManager
 from .options.types import Options, choices_for_background_image_layout, nullable_colors
 from .options.utils import KeyboardMode, KeyDefinition, MapType, clamp_font_size
-from .os_window_size import initial_window_size_func
+from .os_window_size import initial_window_size_func, remembered_window_position, remembered_window_state
 from .popups import pad_popup, popup_for_choices, popup_for_line
 from .scrollback_pager import (
     LiveHistoryFeed,
@@ -183,6 +184,7 @@ from .session import (
     default_save_as_session_opts,
     get_os_window_sizing_data,
     goto_session,
+    launch_background_processes,
     most_recent_session,
     save_as_session,
 )
@@ -216,7 +218,7 @@ from .utils import (
 from .window import CommandOutput, CwdRequest, Window, global_watchers
 
 if TYPE_CHECKING:
-    from .domain_resume import Request as ResumeRequest
+    from .domain_startup import Request as ConnectRequest
     from .fast_data_types import OSWindowSize
     from .rc.base import ResponseType
 # }}}
@@ -554,6 +556,12 @@ class VisualSelect:
             focus_os_window(self.prev_os_window_id, True)
 
 
+def shows_only_placeholders(tm: TabManager) -> bool:
+    "Such OS windows are closed once the real windows have been created"
+    windows = tuple(w for tab in tm for w in tab)
+    return bool(windows) and all(w.is_connect_placeholder for w in windows)
+
+
 class Boss:
     def __init__(
         self,
@@ -672,9 +680,16 @@ class Boss:
             wname = wname or getattr(startup_session, 'os_window_name', None) or self.args.name or wclass
             wtitle = override_title or getattr(startup_session, 'os_window_title', None) or self.args.title
             window_state = window_state or getattr(startup_session, 'os_window_state', None)
+            # the first of the real OS windows takes the place of the last closed one
+            replaces_last_closed = all(shows_only_placeholders(tm) for tm in self.os_window_map.values())
+            if window_state is None and replaces_last_closed:
+                has_size = bool(getattr(startup_session, 'os_window_size', None))
+                window_state = remembered_window_state(opts_for_size or get_options(), self.cached_values, has_size)
             wstate = parse_os_window_state(window_state) if window_state is not None else None
             if x is None and y is None and startup_session is not None and startup_session.os_window_position is not None and not is_wayland():
                 x, y = startup_session.os_window_position
+            if x is None and y is None and replaces_last_closed:
+                x, y = remembered_window_position(get_options(), self.cached_values)
             with startup_notification_handler(do_notify=startup_id is not None, startup_id=startup_id) as pre_show_callback:
                 os_window_id = create_os_window(
                     initial_window_size_func(size_data, self.cached_values),
@@ -1242,17 +1257,17 @@ class Boss:
                 self.launch_urls(*cmdline_args_for_open, no_replace_window=True)
                 return None
             args.args = rest
-            resume_request: ResumeRequest | None = None
-            if args.resume:
-                from .domain_resume import invalid_resume_args, take_request
+            connect_request: ConnectRequest | None = None
+            if args.connect:
+                from .domain_startup import invalid_connect_args, take_request
 
                 args.session = data['session_arg']
-                if err := invalid_resume_args(args):
+                if err := invalid_connect_args(args):
                     self.show_error(_('Invalid single instance command received'), err)
                     if n := data.get('notify_on_os_window_death'):
                         self.notify_on_os_window_death(n)
                     return None
-                resume_request = take_request(args)
+                connect_request = take_request(args)
             opts = create_opts(args)
             if data['session_data']:
                 if data['session_data'] == 'none':
@@ -1307,17 +1322,11 @@ class Boss:
 
             def start_normally() -> None:
                 focused_os_window = os_window_id = 0
-                default_session = opts.startup_session if resume_request is not None else None
+                default_session = opts.startup_session if connect_request is not None else None
                 for session in create_sessions(opts, args, respect_cwd=True, env_when_no_session=clean_env, default_session=default_session):
                     if not session.has_non_background_processes:
                         # background only do not create an OS Window
-                        from .launch import LaunchSpec, launch
-
-                        for tab in session.tabs:
-                            for window in tab.windows:
-                                if window.is_background_process:
-                                    assert isinstance(window.launch_spec, LaunchSpec)
-                                    launch(get_boss(), window.launch_spec.opts, window.launch_spec.args)
+                        launch_background_processes(self, session)
                         continue
                     os_window_id = add_os_window(session)
                     if session.focus_os_window:
@@ -1327,12 +1336,12 @@ class Boss:
                 elif activation_token and is_wayland() and os_window_id:
                     focus_os_window(os_window_id, True, activation_token)
 
-            if resume_request is None:
+            if connect_request is None:
                 start_normally()
             else:
-                from .domain_resume import Resume
+                from .domain_startup import StartupConnect
 
-                def on_resumed(os_window_ids: list[int]) -> None:
+                def on_connected(os_window_ids: list[int]) -> None:
                     def notify(address: str, existing_action: Callable[[], None] | None) -> None:
                         self.notify_on_os_window_death(address)
                         if existing_action is not None:
@@ -1345,7 +1354,7 @@ class Boss:
                             # it was already open and something else can also be waiting for it to close
                             self.os_window_death_actions[os_window_id] = partial(notify, notify_address, self.os_window_death_actions.get(os_window_id))
 
-                Resume(self, resume_request, add_os_window, start_normally, on_resumed, activation_token).start()
+                StartupConnect(self, connect_request, add_os_window, start_normally, on_connected, activation_token, args.directory, args, opts).start()
         else:
             log_error('Unknown message received over single instance socket, ignoring')
         return None
@@ -2805,6 +2814,7 @@ class Boss:
         if not is_layer_shell:
             if opts.remember_window_position and not is_wayland() and not self.os_window_map:
                 self.cached_values['window-pos'] = x, y
+                self.cached_values['monitor-geometry'] = glfw_get_monitor_geometry()
                 self.cached_values['monitor-workarea'] = glfw_get_monitor_workarea()
             self.cached_values['window-size'] = viewport_width, viewport_height
             self.cached_values['window-state'] = 'maximized' if was_maximized else 'normal'
@@ -4574,7 +4584,8 @@ class Boss:
         Connect to the programs running in a domain
 
         Opens windows for the programs, arranged as they were when they were last used in
-        kitty. If nothing is running in the domain, a shell is started in it. Without
+        kitty. If nothing is running in the domain, a shell is started in it. If another
+        kitty is using them, the windows are read-only here, see :ref:`domain_read_only`. Without
         arguments, the domain is chosen from a list. For example::
 
             # Choose from a list
@@ -4583,7 +4594,7 @@ class Boss:
             map f2 connect_domain work
             # Connect to a group in it, which is created if it does not exist
             map f3 connect_domain work mail
-            # Do not ask before taking control from another kitty
+            # Take control, even if another kitty is using the windows
             map f4 connect_domain --take-control work
             # Only look at what is happening in it, without disturbing another kitty using it
             map f5 connect_domain --read-only work

@@ -146,13 +146,13 @@ Detailed list of changes
 
 - Run programs in :doc:`domains </kittens/daemon>` so that they keep running when kitty
   quits, using :option:`launch --domain`. Use :ac:`connect_domain` to get their
-  windows back, arranged as they were, or :option:`kitty --resume` to do so when
-  starting kitty, and :code:`kitten domain` to list the domains and the programs
-  in them. Domains can also be on :ref:`other computers <domain_ssh>`, using
-  ssh. Session files can use domains as well, with the new ``domain`` keyword.
-  The programs in domains keep running when kitty is updated. Other kitty
-  instances can :ref:`view the windows <domain_read_only>` of a domain while
-  they are being used (:iss:`11109`)
+  windows back, arranged as they were, or :option:`kitty --connect` to start kitty
+  connected to a domain, without needing to configure anything. Use :code:`kitten
+  domain` to list the domains and the programs in them. Domains can also be on
+  :ref:`other computers <domain_ssh>`, using ssh. Session files can use domains
+  as well, with the new ``domain`` keyword. The programs in domains keep running
+  when kitty is updated. Other kitty instances can :ref:`view the windows
+  <domain_read_only>` of a domain while they are being used (:iss:`11109`)
 
 - The confirmations and questions kitty asks, such as when closing a tab or OS
   window or when a program wants to read the clipboard, are now shown in
@@ -276,6 +276,10 @@ Detailed list of changes
   uses tree-sitter grammars, making it several times faster and more accurate,
   and kitten starts up faster
 
+- The :doc:`diff </kittens/diff>`, :doc:`pager </kittens/pager>` and
+  :doc:`choose-files </kittens/choose-files>` kittens now highlight the syntax
+  of :file:`kitty.conf`, the other config files of kitty and session files
+
 - kitten @: Fix connecting to kitty via ``ip4:``, ``ip6:`` and IPv6 addresses
   not enclosed in brackets, such as ``tcp6:::1:1234``, which is the form in
   :envvar:`KITTY_LISTEN_ON` when kitty listens on such an address. Also
@@ -286,6 +290,12 @@ Detailed list of changes
 - Building kitty now requires libfribidi, libbrotlidec (except on macOS), the
   shader-slang development files and a C++ compiler and, for the Vulkan
   driver, the Vulkan headers
+
+- :opt:`remember_window_position` now also applies to an OS window created when
+  there are no others, such as by clicking the dock icon on macOS. Also fix the
+  wrong position being remembered for fullscreen OS windows, and the position
+  being ignored after closing one on macOS. Session files now also record the
+  monitor a fullscreen OS window is currently on (:pull:`11161`)
 
 - Fix several crashes: when pressing a key immediately after clicking a
   hyperlink that opens an overlay window (:iss:`10953`), when a watcher
@@ -494,6 +504,29 @@ Detailed list of changes
 
 - Fix a rare failure to notice that a background process has exited, when it
   exits immediately after being started
+
+- hints kitten: Fix a :option:`kitty +kitten hints --alphabet` with non-ASCII
+  characters, such as ``фывапролдж``, giving garbled hints that cannot be
+  selected by typing them (:pull:`11162`)
+
+- themes kitten: Fix the colors of themes from the collection that separate
+  the setting name from its value with tabs, such as PaperColor Light, being
+  missing from the preview and when used as the :opt:`kitten-ssh.color_scheme`
+  of the ssh kitten (:pull:`11163`)
+
+- Command line: Report an error when a single letter flag that takes a value is
+  not the last flag in a group, as kittens do, instead of crashing, as with
+  ``kitty -o1 font_size=12``, or silently ignoring the value, as with
+  ``kitty -T1 x`` (:pull:`11164`)
+
+- :doc:`Open actions <open_actions>`: Fix the regular expression in
+  ``fragment_matches`` being converted to lowercase, which meant that, for
+  example, ``^L[0-9]+$`` did not match ``#L12`` and ``\D`` was treated as
+  ``\d``. It is now case sensitive, like ``url`` (:pull:`11165`)
+
+- hints kitten: Report an error instead of crashing when
+  :option:`kitty +kitten hints --prefix-free` is used with a single character
+  alphabet
 
 
 0.51.1 [2026-11-23]

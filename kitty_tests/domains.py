@@ -122,7 +122,8 @@ new_window.counter = 0
 def text(w): return '\\n'.join(str(w.screen.line(i)) for i in range(w.screen.lines)).rstrip()
 
 def wait_for(cond, what):
-    deadline = time.monotonic() + 10
+    # Only reached on failure. Long, as everything is many times slower when the whole test suite is running.
+    deadline = time.monotonic() + 30
     while not cond():
         boss.child_monitor.parse_input_once()
         report_reaped_pids()
@@ -341,6 +342,9 @@ wait_for(lambda: login.id in boss.closed and 'Permission denied' in message(w), 
 # cancelling
 assert not timers, timers
 login = None
+# asking to connect while an attempt that cannot ask for the password is being made
+with kitty.domain.without_user():
+    kitty.domain.connect()
 press_enter(w)
 wait_for(lambda: login is not None and 'Password:' in text(login), 'the password prompt')
 boss.mark_window_for_close(login.id)
@@ -355,8 +359,8 @@ wait_for_reconnect()
 
 # the login shell of the user, in the directory of another window
 shell = new_window('', runs_default_shell=True)
-wait_for(lambda: shell.child.process_info, 'the shell')
-assert '-l' in shell.child.cmdline, shell.child.cmdline
+# the process info can be from before the shell was run
+wait_for(lambda: shell.child.process_info and '-l' in shell.child.cmdline, 'the shell')
 boss.mark_window_for_close(shell.id)
 boss.mark_window_for_close(flood.id)
 wait_for(lambda: flood.id in boss.closed, 'flooding window to close')
@@ -816,15 +820,15 @@ os._exit(0)
 
 
 class TestDomains(BaseTest):
-    def run_script(self, script):
+    def run_script(self, script, **extra_env):
         # The daemon can still be removing its files when the script ends
         with tempfile.TemporaryDirectory(prefix='kd', ignore_cleanup_errors=True) as tdir:
             # see TestTalkThread.run_script()
             code = f'exec(compile({PRELUDE + script!r}, "domains-test", "exec", optimize=0), {{}})'
-            env = dict(os.environ, KITTY_CACHE_DIRECTORY=os.path.join(tdir, 'cache'))
+            env = dict(os.environ, KITTY_CACHE_DIRECTORY=os.path.join(tdir, 'cache'), **extra_env)
             try:
                 p = subprocess.run(
-                    [kitty_exe(), '+runpy', code, os.path.join(tdir, 's')], capture_output=True, text=True, timeout=40, env=env, start_new_session=True
+                    [kitty_exe(), '+runpy', code, os.path.join(tdir, 's')], capture_output=True, text=True, timeout=90, env=env, start_new_session=True
                 )
             finally:
                 # The daemon exits by itself, unless the test failed
@@ -841,10 +845,10 @@ class TestDomains(BaseTest):
         self.run_script(LIFE_CYCLE)
 
     def test_domain_connector(self):
-        self.run_script(CONNECTOR)
+        self.run_script(CONNECTOR, KITTY_DOMAIN_IDLE_TIMEOUT='100ms')
 
     def test_domain_upgrade(self):
-        self.run_script(UPGRADE)
+        self.run_script(UPGRADE, KITTY_DOMAIN_IDLE_TIMEOUT='100ms')
 
     def test_domain_detach(self):
         self.run_script(DETACH)
@@ -854,6 +858,25 @@ class TestDomains(BaseTest):
 
     def test_domain_control(self):
         self.run_script(CONTROL)
+
+    def test_domain_program_killed_on_reconnecting_is_forgotten(self):
+        from unittest.mock import patch
+
+        from kitty.domains import Domain
+
+        replies = {}
+
+        def request(self, cmd, args, callback=None, fd=-1):
+            replies[cmd] = callback
+
+        d = Domain('ssh://h')
+        d.peer_id, d.uids_to_kill = 1, {'a'}
+        with patch.object(Domain, 'request', request), patch('kitty.domains.remember_domain'), patch('kitty.domains.forget_domain') as forget:
+            d.on_hello({}, None)
+            # the list was requested before the program was killed, so it is still in it
+            replies['list']({'groups': [{'windows': [{'uid': 'a'}]}]}, None)
+        self.ae(d.program_uids, set())
+        forget.assert_called_with(d.address)
 
     def test_domain_on_other_computer_is_not_trusted(self):
         from types import SimpleNamespace

@@ -37,6 +37,105 @@ class TestSessions(BaseTest):
             self.assertTrue(sd.remember_window_size)
             self.ae(initial_window_size_func(sd, remembered)(10, 20, 72, 72, 1, 1), (900, 600))
 
+    def test_remembered_window_position(self) -> None:
+        from kitty.boss import Boss
+        from kitty.fast_data_types import WINDOW_MAXIMIZED, WINDOW_NORMAL
+
+        geometry = ((0, 0, 1920, 1080),)
+        # lists, as the cached values are loaded from JSON
+        cached = {'window-pos': [120, 340], 'monitor-geometry': [list(x) for x in geometry]}
+        with_pos, without_pos = parse_session('os_window_position 5x6\nlaunch\nnew_os_window\nlaunch', self.set_options())
+
+        def os_window(*is_placeholder: bool) -> list[list[Any]]:
+            return [[SimpleNamespace(is_connect_placeholder=x) for x in is_placeholder]]
+
+        def create_args(
+            session: Any = None,
+            enabled: bool = True,
+            others: Any = None,
+            wayland: bool = False,
+            current: Any = geometry,
+            cached: Any = cached,
+            work_areas: Any = geometry,
+            **kw: Any,
+        ) -> Any:
+            self.set_options({'remember_window_position': enabled, 'remember_window_size': True})
+            with (
+                patch('kitty.boss.create_os_window', return_value=2) as create,
+                patch('kitty.boss.TabManager'),
+                patch('kitty.boss.is_wayland', return_value=wayland),
+                patch('kitty.os_window_size.is_wayland', return_value=wayland),
+                patch('kitty.os_window_size.glfw_get_monitor_geometry', return_value=current),
+                patch('kitty.os_window_size.glfw_get_monitor_workarea', return_value=work_areas),
+            ):
+                os_window_map = {} if others is None else {1: others}
+                boss = SimpleNamespace(args=SimpleNamespace(cls='', name='', title=''), cached_values=cached, os_window_map=os_window_map)
+                Boss.add_os_window(cast(Any, boss), session, **kw)
+                return create.call_args
+
+        def position(*a: Any, **kw: Any) -> tuple[int | None, int | None]:
+            ca = create_args(*a, **kw)
+            return ca.kwargs['x'], ca.kwargs['y']
+
+        def state(*a: Any, **kw: Any) -> int | None:
+            return cast(int | None, create_args(*a, **kw).args[5])
+
+        self.ae(position(), (120, 340))
+        self.ae(position(without_pos), (120, 340))
+        # explicit positions win
+        self.ae(position(with_pos), (5, 6))
+        self.ae(position(x=7, y=8), (7, 8))
+        # otherwise the OS window is placed as usual
+        self.ae(position(others=os_window(False)), (None, None))
+        self.ae(position(others=os_window(True, False)), (None, None))
+        # the placeholder shown while resuming is replaced by the real windows
+        self.ae(position(others=os_window(True)), (120, 340))
+        self.ae(position(enabled=False), (None, None))
+        self.ae(position(wayland=True), (None, None))
+        self.ae(position(current=((0, 0, 800, 600),)), (None, None))
+        self.ae(position(cached={}), (None, None))
+        # a dock or panel now covers the position
+        covered = ((200, 0, 1720, 1080),)
+        both = cached | {'monitor-workarea': [list(x) for x in geometry]}
+        self.ae(position(cached=both, work_areas=covered), (None, None))
+        self.ae(position(cached=both), (120, 340))
+        # the OS window was deliberately placed outside the work area
+        self.ae(position(cached=both | {'monitor-workarea': [list(x) for x in covered]}, work_areas=covered), (120, 340))
+        # saved by an older version of kitty
+        old = {'window-pos': [120, 340], 'monitor-workarea': [list(x) for x in geometry]}
+        self.ae(position(cached=old), (120, 340))
+        self.ae(position(cached=old, work_areas=covered), (None, None))
+
+        maximized = cached | {'window-state': 'maximized'}
+        self.ae(state(cached=maximized), WINDOW_MAXIMIZED)
+        self.ae(state(cached=maximized, window_state='normal'), WINDOW_NORMAL)
+        self.assertIsNone(state(cached=maximized, others=os_window(False)))
+        self.assertIsNone(state(next(parse_session('os_window_size 80c 24c\nlaunch', self.set_options())), cached=maximized))
+
+    def test_remembering_window_position(self) -> None:
+        from kitty.boss import Boss
+
+        geometry = ((0, 0, 1920, 1080),)
+
+        def remembered(enabled: bool = True, others: bool = False, wayland: bool = False, is_layer_shell: bool = False) -> tuple[Any, Any]:
+            self.set_options({'remember_window_position': enabled})
+            boss = SimpleNamespace(cached_values={}, os_window_map={1: None, 2: None} if others else {1: None}, window_id_map={}, os_window_death_actions={})
+            with (
+                patch('kitty.boss.is_wayland', return_value=wayland),
+                patch('kitty.boss.glfw_get_monitor_geometry', return_value=geometry),
+                patch('kitty.boss.glfw_get_monitor_workarea', return_value=geometry),
+                patch('kitty.boss.cocoa_set_menubar_title'),
+            ):
+                Boss.on_os_window_closed(cast(Any, boss), 1, 120, 340, 640, 400, False, is_layer_shell)
+            return boss.cached_values.get('window-pos'), boss.cached_values.get('monitor-geometry')
+
+        self.ae(remembered(), ((120, 340), geometry))
+        # only the position of the last OS window to be closed is remembered
+        self.ae(remembered(others=True), (None, None))
+        self.ae(remembered(enabled=False), (None, None))
+        self.ae(remembered(wayland=True), (None, None))
+        self.ae(remembered(is_layer_shell=True), (None, None))
+
     def test_session_os_window_geometry(self) -> None:
         from kitty.fast_data_types import WINDOW_FULLSCREEN, WINDOW_MAXIMIZED, WINDOW_NORMAL
         from kitty.tabs import os_window_geometry_as_session
@@ -442,6 +541,13 @@ class TestSessions(BaseTest):
         )
         # the window that is created when there are none
         self.ae(domains_in('new_tab x\ndomain local: mail'), [('local:', 'mail')])
+        # the domain given to --connect applies to everything for which the file does not say otherwise
+        text = 'launch\nlaunch --domain=!\ndomain !\nlaunch\nnew_tab\nlaunch\nnew_os_window\nlaunch\nnew_tab empty'
+        found = [
+            [(getattr(w.launch_spec, 'opts', SimpleNamespace(domain='')).domain or '', w.domain_window.group) for t in s.tabs for w in t.windows]
+            for s in parse_session(text, opts, default_domain=('local:d', 'g'))
+        ]
+        self.ae(found, [[('local:d', 'g'), ('!', ''), ('', ''), ('local:d', 'g')], [('local:d', 'g'), ('local:d', 'g')]])
         self.ae(domains_in('domain local: mail\nnew_os_window\nlayout tall'), [('local:', 'mail'), ('', '')])
         (session,) = parse_session('cd /tmp\ndomain local:', opts)
         self.ae(cast(LaunchSpec, session.tabs[0].windows[0].launch_spec).opts.cwd, '/tmp')

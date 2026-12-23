@@ -8,6 +8,7 @@
 # https://www.sphinx-doc.org/en/master/config
 
 import glob
+import logging
 import os
 import re
 import subprocess
@@ -71,6 +72,9 @@ extensions = [
 ogp_site_url = website_url()
 # OGP needs a PNG image because of: https://github.com/wpilibsuite/sphinxext-opengraph/issues/96
 ogp_social_cards = {'image': '../logo/kitty.png'}
+# The social card font, Roboto Flex, is a variable font of which matplotlib can
+# only use the regular weight, so silence its complaints about the bold weight.
+logging.getLogger('matplotlib.font_manager').addFilter(lambda record: 'Failed to find font weight bold for Roboto Flex' not in record.getMessage())
 
 # Add any paths that contain templates here, relative to this directory.
 templates_path = ['_templates']
@@ -537,6 +541,11 @@ class ConfLexer(RegexLexer):
                 'action',
             ),
             (r'(symbol_map)(\s+)(\S+)(\s+)(.+?)$', bygroups(Keyword.Declaration, Whitespace, String, Whitespace, Literal)),
+            (
+                # name, address of the domain and, for SSH domains, options for ssh
+                r'(domain)([ \t]+)(\S+)([ \t]+)(\S+)([ \t]*)(.*?)$',
+                bygroups(Keyword.Declaration, Whitespace, Name.Label, Whitespace, Name.Namespace, Whitespace, String),
+            ),
             (r'([a-zA-Z_0-9]+)(\s+)', bygroups(Name.Variable, Whitespace), 'args'),
         ],
         'action': [
