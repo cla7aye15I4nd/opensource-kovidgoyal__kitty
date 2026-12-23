@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 # License: GPLv3 Copyright: 2026, Kovid Goyal <kovid at kovidgoyal.net>
 
-# kitty --connect, both when kitty is starting and when it is already running, with --single-instance
+# kitty +connect, both when kitty is starting and when it is already running, with --single-instance
 
 import os
 from collections.abc import Callable, Sequence
@@ -10,6 +10,7 @@ from functools import partial
 from gettext import gettext as _
 from typing import NamedTuple
 
+from .cli import parse_args
 from .cli_stub import CLIOptions
 from .domain_connect import (
     Connector,
@@ -28,7 +29,9 @@ from .domain_layout import arrange_windows
 from .domains import DEFAULT_GROUP, DomainError, address_of_domain, display_name_of_domain, is_remote_domain
 from .fast_data_types import focus_os_window, get_options
 from .options.types import Options
+from .os_window_size import window_state_from_cli
 from .session import Session, create_sessions, launch_background_processes
+from .simple_cli_definitions import connect_message, connect_options_spec, connect_usage
 from .tabs import SpecialWindow, TabManager
 from .typing_compat import BossType
 from .utils import log_error
@@ -36,7 +39,7 @@ from .window import Window
 
 LIST_TIMEOUT = 5.0  # seconds, for all domains on this computer to answer when kitty is starting
 UidsOpenHere = Callable[[str], frozenset[str]]
-# The values of --connect-type
+# The values of --type
 AUTO, RESUME_ONLY, START_ONLY = 'auto', 'resume-only', 'start-only'
 
 
@@ -45,29 +48,19 @@ def has_session(args: CLIOptions) -> bool:
 
 
 def invalid_connect_args(args: CLIOptions) -> str:
-    """Why the command line cannot be used, as far as connecting to domains is concerned, empty if it can"""
-    connect_type = getattr(args, 'connect_type', AUTO)  # these options are not present for panels
-    if not getattr(args, 'connect', False):
-        return '' if connect_type == AUTO else _('--connect-type can only be used with --connect')
-    for name, used in (
-        ('--hold', args.hold),
-        ('--exit-code-from-first-window', args.exit_code_from_first_window),
-    ):
-        if used:
-            return _('--connect cannot be used with {}').format(name)
+    """Why the command line of kitty +connect cannot be used, empty if it can"""
+    connect_type = args.connect_type
     if args.take_control and args.read_only:
         return _('--take-control and --read-only cannot be used together')
-    if option := next((x for x in args.args if x.startswith('-')), ''):
-        return _('Options must come before the name of the domain, move {} there').format(option)
     if len(args.args) > 2:
-        return _('--connect can be followed by at most the name of a domain and of a group in it, not: {}').format(' '.join(args.args))
+        return _('+connect can be followed by at most the name of a domain and of a group in it, not: {}').format(' '.join(args.args))
     if args.args and has_session(args) and (connect_type == RESUME_ONLY or args.read_only):
-        return _('--session is used only to start programs in the domain, so it cannot be used with --read-only or --connect-type=resume-only')
+        return _('--session is used only to start programs in the domain, so it cannot be used with --read-only or --type=resume-only')
     if connect_type == START_ONLY:
         if not args.args:
-            return _('--connect-type=start-only needs the name of a domain')
+            return _('--type=start-only needs the name of a domain')
         if args.read_only:
-            return _('--connect-type=start-only cannot be used with --read-only')
+            return _('--type=start-only cannot be used with --read-only')
     return ''
 
 
@@ -90,13 +83,37 @@ class Request(NamedTuple):
         return self.connect_type != RESUME_ONLY and not self.read_only
 
 
-def take_request(args: CLIOptions) -> Request | None:
-    if not getattr(args, 'connect', False):
-        return None
+def take_request(args: CLIOptions) -> Request:
     names = list(args.args)
     # so that they are not used as a program to run
     args.args = []
     return Request(names[0] if names else None, names[1] if len(names) > 1 else None, args.take_control, args.read_only, args.connect_type)
+
+
+def connect_args_in_cmdline(argv: Sequence[str]) -> list[str] | None:
+    """The arguments of kitty +connect, if argv, which does not include the executable, is for it"""
+    if argv[:1] == ['+connect']:
+        return list(argv[1:])
+    if argv[:2] == ['+', 'connect']:
+        return list(argv[2:])
+    return None
+
+
+def parse_connect_cmdline(argv: list[str]) -> tuple[CLIOptions, Request]:
+    """Parse the arguments of kitty +connect, raising SystemExit if they cannot be used"""
+    args, names = parse_args(
+        args=argv,
+        ospec=connect_options_spec,
+        usage=connect_usage,
+        message=connect_message,
+        appname='kitty +connect',
+        result_class=CLIOptions,
+        interspersed_args=True,
+    )
+    args.args = names
+    if err := invalid_connect_args(args):
+        raise SystemExit(err)
+    return args, take_request(args)
 
 
 class What(Enum):
@@ -428,7 +445,7 @@ class ConnectAtStartup:
 
     def run(self, boss: BossType, first_os_window_id: int) -> None:
         first: int | None = first_os_window_id
-        start_as = boss.args.start_as if boss.args.start_as and boss.args.start_as != 'normal' else None  # ty: ignore[redundant-condition]
+        start_as = window_state_from_cli(boss.args.start_as)
 
         def add_os_window(session: Session) -> int:
             nonlocal first

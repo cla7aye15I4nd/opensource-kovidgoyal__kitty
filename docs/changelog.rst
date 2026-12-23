@@ -146,7 +146,7 @@ Detailed list of changes
 
 - Run programs in :doc:`domains </kittens/daemon>` so that they keep running when kitty
   quits, using :option:`launch --domain`. Use :ac:`connect_domain` to get their
-  windows back, arranged as they were, or :option:`kitty --connect` to start kitty
+  windows back, arranged as they were, or :ref:`kitty +connect <domain_connect_cli>` to start kitty
   connected to a domain, without needing to configure anything. Use :code:`kitten
   domain` to list the domains and the programs in them. Domains can also be on
   :ref:`other computers <domain_ssh>`, using ssh. Session files can use domains
@@ -285,11 +285,50 @@ Detailed list of changes
   :envvar:`KITTY_LISTEN_ON` when kitty listens on such an address. Also
   ``tcp4:`` and ``tcp6:`` with IP addresses now use the specified address family
 
+- Fix an IPv6 address in the :opt:`listen_on` setting being discarded when
+  picking a random port, causing kitty to listen for remote control connections
+  on all network interfaces instead of the specified one, for example,
+  ``tcp6:[::1]:0``
+
 - macOS: kitty now requires macOS 14 or newer
 
 - Building kitty now requires libfribidi, libbrotlidec (except on macOS), the
   shader-slang development files and a C++ compiler and, for the Vulkan
   driver, the Vulkan headers
+
+- Fix :code:`kitten @ resize-os-window --action=toggle-fullscreen` reporting an
+  error when leaving fullscreen
+
+- :option:`kitty --start-as`:code:`=normal` now overrides the window state from
+  the session file and the one remembered because of :opt:`remember_window_size`.
+  Its default is now :code:`auto`
+
+- macOS: Fix an OS window losing its transparency or being unable to toggle
+  fullscreen when macOS fails to make it enter or leave fullscreen
+
+- macOS: Fix an OS window closed before it could become fullscreen being
+  remembered as not fullscreen
+
+- Fix the size of the screen being remembered as the OS window size, or saved in
+  a session file, when the window manager, rather than kitty, made the OS window
+  fullscreen
+
+- :opt:`remember_window_size` now also remembers whether the last OS window was
+  fullscreen, so closing a fullscreen OS window makes the next one start
+  fullscreen. This includes OS windows made fullscreen with
+  :option:`kitty --start-as` or a session file. Use
+  :option:`kitty --start-as`:code:`=normal` to not start fullscreen, or set
+  :opt:`remember_window_size` to :code:`no` (:pull:`11167`)
+
+- macOS: Fix OS windows created fullscreen sometimes not becoming fullscreen
+  (:pull:`11167`)
+
+- X11: Fix the OS window position drifting by the size of the window
+  decorations every time it is restored, with window managers such as i3
+
+- X11: Fix the wrong OS window position being remembered, or saved in a session
+  file, when the window manager, rather than kitty, made the OS window
+  fullscreen
 
 - :opt:`remember_window_position` now also applies to an OS window created when
   there are no others, such as by clicking the dock icon on macOS. Also fix the
@@ -527,6 +566,51 @@ Detailed list of changes
 - hints kitten: Report an error instead of crashing when
   :option:`kitty +kitten hints --prefix-free` is used with a single character
   alphabet
+
+- hyperlinked_grep kitten: Fix ``--kitten hyperlink`` having no effect unless
+  ``none`` was used, so that, for example, ``--kitten hyperlink=matching_lines``
+  still added hyperlinks to the file headers and context lines. Also fix
+  ``--kitten hyperlink=none`` not passing the command line directly to ``rg``.
+  Regressions from the port to Go in 0.28.0 (:pull:`11170`)
+
+- Line editing in kittens: Fix text deleted by several backward deletions in a
+  row, such as pressing :kbd:`ctrl+w` twice, being pasted back in the wrong
+  order by :kbd:`ctrl+y`, and line breaks being lost from text deleted across
+  lines (:pull:`11171`)
+
+- Line editing in kittens: Fix the cursor moving to another line when there is
+  no word to delete, which caused text pasted afterwards to go in the wrong
+  place
+
+- Line editing in kittens: Fix typing a numeric argument, such as with
+  :kbd:`alt+2`, between two deletions causing :kbd:`ctrl+y` to paste back only
+  the text of the second one
+
+- Fix :option:`kitten @ send-text --bracketed-paste` wrapping the text again
+  for every additional window when sending to multiple windows, and with
+  ``auto``, wrapping it for windows that have not turned on bracketed paste mode
+  (:pull:`11172`)
+
+- Fix :option:`kitten @ send-text --bracketed-paste` sending an extra empty
+  paste after text read from a file or STDIN, which some programs, such as the
+  Python REPL, report as an error
+
+- Fix :option:`kitten @ send-text --bracketed-paste` sending large amounts of
+  text as multiple pastes, which some programs, such as vim, turn into
+  corrupted text
+
+- Fix matching tabs by ``pid``, ``cwd`` and ``cmdline`` not working when
+  combined with other fields, as in ``title:code or cwd:/tmp`` or ``not
+  cwd:/tmp``, and a non-numeric ``index`` or ``recent`` giving a traceback
+  (:pull:`11174`)
+
+- icat kitten: Fix images placed in the first column with
+  :option:`kitty +kitten icat --place` being drawn one column to the right when
+  using Unicode placeholders, which is always the case in tmux (:pull:`11175`)
+
+- icat kitten: Fix an image slightly wider than its :option:`kitty +kitten icat
+  --place` rectangle sometimes being drawn at the current cursor position, or
+  followed by an extra newline, when aligned to the right or center
 
 
 0.51.1 [2026-11-23]

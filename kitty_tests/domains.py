@@ -170,7 +170,8 @@ write(w, b'input\\n')
 wait_for(lambda: 'got input' in text(w), 'input')
 w.child.resize(boss.child_monitor, w.id, (12, 70, 700, 240))
 wait_for(lambda: w.child.process_info, 'process info')
-assert w.child.current_cwd == '/' and w.child.get_foreground_exe() == '/bin/sh', w.child.process_info
+# under emulation, such as with qemu-user, the cmdline starts with that of the emulator
+assert w.child.current_cwd == '/' and '/bin/sh' in w.child.foreground_process(False)['cmdline'], w.child.process_info
 pid = w.child.root_pid
 
 # losing the connection
@@ -611,7 +612,13 @@ for i, exe in enumerate((new_kitten, domains.kitten_exe())):
     old_peer_id = kitty.domain.peer_id
     upgrade(exe)
     if os.path.isdir('/proc/self'):
-        assert os.path.samefile(os.readlink(f'/proc/{pid}/exe'), exe)
+        running = os.readlink(f'/proc/{pid}/exe')
+        # under emulation this is the emulator, which need not be visible in a chroot
+        if not os.path.basename(running).startswith('qemu-'):
+            assert os.path.samefile(running, exe)
+        else:
+            with open(f'/proc/{pid}/cmdline', 'rb') as f:
+                assert os.fsencode(exe) in f.read().split(b'\\0')
     # the windows are connected again without doing anything
     wait_for(lambda: kitty.domain.peer_id not in (0, old_peer_id), 'a new connection')
     wait_for(lambda: all(w.child.state is State.attached and not w.child.is_disconnected for w in (a, busy, ends)), 'reconnection')
@@ -877,6 +884,55 @@ class TestDomains(BaseTest):
             replies['list']({'groups': [{'windows': [{'uid': 'a'}]}]}, None)
         self.ae(d.program_uids, set())
         forget.assert_called_with(d.address)
+
+    def test_domain_stale_exit_is_not_acknowledged(self):
+        from unittest.mock import MagicMock, patch
+
+        from kitty.domains import Domain, DomainChild, State
+
+        sent = []
+
+        def request(self, cmd, args, callback=None, fd=-1):
+            sent.append(cmd)
+
+        d = Domain('unix:/does-not-exist')
+
+        def exited():
+            d.on_event('exited', {'uid': 'a', 'exit_status': 3})
+
+        def child(state=State.attaching, **kw):
+            ans = DomainChild.for_running_program(d, 'default', 'a', ['sh'], '/', 1, False)
+            ans.state = state
+            for k, v in kw.items():
+                setattr(ans, k, v)
+            d.children[:] = [ans]
+            return ans
+
+        def attach_result(c, **result):
+            c.on_attach_result(MagicMock(), c.size, {'pid': 1, **result}, None)
+
+        with patch.object(Domain, 'request', request), patch.object(Domain, 'program_ended'), patch('kitty.domains.get_boss'):
+            # the window was detached, or is being detached
+            exited()
+            child(State.attached, is_detaching=True)
+            exited()
+            self.ae(sent, [])
+            # the event is for an earlier attachment, as the program had ended before this one
+            c = child()
+            exited()
+            attach_result(c, exit_status=3)
+            self.ae((sent, c.ended_while_disconnected), ([], True))
+            # the program ended after being attached to
+            c = child()
+            exited()
+            self.ae(sent, [])
+            attach_result(c)
+            self.ae((sent, c.wait_status), (['acknowledge-exit'], 3 << 8))
+            # attaching again, as the socket of the window was closed first
+            sent.clear()
+            c = child(has_attached=True)
+            exited()
+            self.ae((sent, c.wait_status), (['acknowledge-exit'], 3 << 8))
 
     def test_domain_on_other_computer_is_not_trusted(self):
         from types import SimpleNamespace

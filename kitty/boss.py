@@ -167,7 +167,7 @@ from .layout.base import set_layout_options
 from .notifications import NotificationManager
 from .options.types import Options, choices_for_background_image_layout, nullable_colors
 from .options.utils import KeyboardMode, KeyDefinition, MapType, clamp_font_size
-from .os_window_size import initial_window_size_func, remembered_window_position, remembered_window_state
+from .os_window_size import initial_window_size_func, remembered_window_position, remembered_window_state, window_state_from_cli
 from .popups import pad_popup, popup_for_choices, popup_for_line
 from .scrollback_pager import (
     LiveHistoryFeed,
@@ -648,7 +648,7 @@ class Boss:
         with Window.set_ignore_focus_changes_for_new_windows():
             for startup_session in si:
                 # The window state from the CLI options will override and apply to every single OS window in startup session
-                wstate = self.args.start_as if self.args.start_as and self.args.start_as != 'normal' else None  # ty: ignore[redundant-condition]
+                wstate = window_state_from_cli(self.args.start_as)
                 wid = self.add_os_window(startup_session, window_state=wstate, os_window_id=os_window_id)
                 if startup_session.focus_os_window:
                     focused_os_window = wid
@@ -1247,8 +1247,15 @@ class Boss:
 
             startup_id = data['environ'].get('DESKTOP_STARTUP_ID', '')
             activation_token = data['environ'].get('XDG_ACTIVATION_TOKEN', '')
+            from .domain_startup import connect_args_in_cmdline, parse_connect_cmdline
+
+            connect_request: ConnectRequest | None = None
             try:
-                args, rest = parse_args(list(data['args'][1:]), result_class=CLIOptions)
+                if (connect_args := connect_args_in_cmdline(data['args'][1:])) is None:
+                    args, rest = parse_args(list(data['args'][1:]), result_class=CLIOptions)
+                else:
+                    args, connect_request = parse_connect_cmdline(connect_args)
+                    rest = []
             except BaseException as e:
                 self.show_error(_('Invalid single instance command received'), _('The command: {0} is invalid with error: {1}').format(data['args'], e))
                 return None
@@ -1257,17 +1264,6 @@ class Boss:
                 self.launch_urls(*cmdline_args_for_open, no_replace_window=True)
                 return None
             args.args = rest
-            connect_request: ConnectRequest | None = None
-            if args.connect:
-                from .domain_startup import invalid_connect_args, take_request
-
-                args.session = data['session_arg']
-                if err := invalid_connect_args(args):
-                    self.show_error(_('Invalid single instance command received'), err)
-                    if n := data.get('notify_on_os_window_death'):
-                        self.notify_on_os_window_death(n)
-                    return None
-                connect_request = take_request(args)
             opts = create_opts(args)
             if data['session_data']:
                 if data['session_data'] == 'none':
@@ -1286,7 +1282,7 @@ class Boss:
             from .child import process_env
 
             clean_env = process_env(data['environ'])
-            wstate = args.start_as if args.start_as and args.start_as != 'normal' else None  # ty: ignore[redundant-condition]
+            wstate = window_state_from_cli(args.start_as)
             notify_address = data.get('notify_on_os_window_death')
             created: set[int] = set()
 
@@ -2807,7 +2803,15 @@ class Boss:
             self.mark_os_window_for_close(os_window_id, NO_CLOSE_REQUESTED)
 
     def on_os_window_closed(
-        self, os_window_id: int, x: int, y: int, viewport_width: int, viewport_height: int, was_maximized: bool, is_layer_shell: bool
+        self,
+        os_window_id: int,
+        x: int,
+        y: int,
+        viewport_width: int,
+        viewport_height: int,
+        was_maximized: bool,
+        was_fullscreen: bool,
+        is_layer_shell: bool,
     ) -> None:
         tm = self.os_window_map.pop(os_window_id, None)
         opts = get_options()
@@ -2817,7 +2821,7 @@ class Boss:
                 self.cached_values['monitor-geometry'] = glfw_get_monitor_geometry()
                 self.cached_values['monitor-workarea'] = glfw_get_monitor_workarea()
             self.cached_values['window-size'] = viewport_width, viewport_height
-            self.cached_values['window-state'] = 'maximized' if was_maximized else 'normal'
+            self.cached_values['window-state'] = 'fullscreen' if was_fullscreen else ('maximized' if was_maximized else 'normal')
         if tm is not None:
             self.domains.on_os_window_closed(tm, x, y, viewport_width, viewport_height)
             tm.destroy(self.quit_close_event() if self.is_quitting else None)

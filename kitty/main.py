@@ -5,6 +5,7 @@ import gc
 import json
 import locale
 import os
+import re
 import shutil
 import sys
 from collections.abc import Generator, Sequence
@@ -70,7 +71,7 @@ from .logout_session import (
 )
 from .options.types import Options, defaults
 from .options.utils import DELETE_ENV_VAR
-from .os_window_size import edge_spacing, initial_window_size_func, remembered_window_position, remembered_window_state
+from .os_window_size import edge_spacing, initial_window_size_func, remembered_window_position, remembered_window_state, window_state_from_cli
 from .types import LayerShellConfig
 from .utils import (
     cleanup_ssh_control_masters,
@@ -86,6 +87,7 @@ from .utils import (
 if TYPE_CHECKING:
     from .boss import FirstWindowExitCode
     from .domain_startup import ConnectAtStartup
+    from .domain_startup import Request as ConnectRequest
 
 
 def set_custom_ibeam_cursor() -> None:
@@ -338,7 +340,9 @@ def import_slow_modules() -> None:
 slow_modules_importer: Thread | None = None
 
 
-def _run_app(opts: Options, args: CLIOptions, bad_lines: Sequence[BadLine] = (), talk_fd: int = -1) -> 'FirstWindowExitCode | None':
+def _run_app(
+    opts: Options, args: CLIOptions, bad_lines: Sequence[BadLine] = (), talk_fd: int = -1, connect_request: 'ConnectRequest | None' = None
+) -> 'FirstWindowExitCode | None':
     # Joined here rather than in kitty_main() so that font selection, started
     # in AppRunner.__call__(), runs in parallel with the imports
     if slow_modules_importer is not None:
@@ -350,11 +354,10 @@ def _run_app(opts: Options, args: CLIOptions, bad_lines: Sequence[BadLine] = (),
     global _is_panel_kitten
     _is_panel_kitten = run_app.cached_values_name == 'panel'
     connect: ConnectAtStartup | None = None
-    if getattr(args, 'connect', False):
+    if connect_request is not None:
         from . import domain_startup
 
-        if (request := domain_startup.take_request(args)) is not None:
-            connect = domain_startup.ConnectAtStartup(request, args)
+        connect = domain_startup.ConnectAtStartup(connect_request, args)
     if _is_panel_kitten and run_app.layer_shell_config and run_app.layer_shell_config.output_name in ('list', 'listjson'):
         list_monitors(run_app.layer_shell_config.output_name == 'listjson')
         return None
@@ -399,10 +402,8 @@ def _run_app(opts: Options, args: CLIOptions, bad_lines: Sequence[BadLine] = (),
         wincls = (startup_sessions[0].os_window_class if startup_sessions else '') or args.cls or appname
         winname = (startup_sessions[0].os_window_name if startup_sessions else '') or args.name or wincls or appname
         wintitle = (startup_sessions[0].os_window_title if startup_sessions else '') or args.title
-        window_state = (args.start_as if args.start_as and args.start_as != 'normal' else None) or (  # ty: ignore[redundant-condition]
-            getattr(startup_sessions[0], 'os_window_state', None) if startup_sessions else None
-        )
-        # Remember the maximized state from the previous session, if enabled and no size is specified in the session.
+        window_state = window_state_from_cli(args.start_as) or (getattr(startup_sessions[0], 'os_window_state', None) if startup_sessions else None)
+        # Remember the maximized or fullscreen state from the previous session, if enabled and no size is specified in the session.
         if window_state is None:
             window_state = remembered_window_state(opts, cached_values, bool(startup_sessions and startup_sessions[0].os_window_size))
         wstate = parse_os_window_state(window_state) if window_state is not None else None
@@ -469,7 +470,9 @@ class AppRunner:
         self.layer_shell_config: LayerShellConfig | None = None
         self.initial_window_size_func = initial_window_size_func
 
-    def __call__(self, opts: Options, args: CLIOptions, bad_lines: Sequence[BadLine] = (), talk_fd: int = -1) -> 'FirstWindowExitCode | None':
+    def __call__(
+        self, opts: Options, args: CLIOptions, bad_lines: Sequence[BadLine] = (), talk_fd: int = -1, connect_request: 'ConnectRequest | None' = None
+    ) -> 'FirstWindowExitCode | None':
         if theme_colors.refresh():
             theme_colors.patch_opts(opts, args.debug_rendering)
         set_options(opts, is_wayland(), args.debug_rendering, args.debug_font_fallback)
@@ -478,7 +481,7 @@ class AppRunner:
             # the results are used when the first OS Window is created
             set_font_family(opts, add_builtin_nerd_font=True, threaded=True)
             startup_timing('Font selection started')
-            return _run_app(opts, args, bad_lines, talk_fd)
+            return _run_app(opts, args, bad_lines, talk_fd, connect_request)
         finally:
             set_options(None)
             free_font_data()  # must free font data before glfw/freetype/fontconfig/opengl etc are finalized
@@ -560,7 +563,9 @@ def expand_listen_on(listen_on: str, from_config_file: bool, env: dict[str, str]
                 listen_on = f'unix:{os.path.join(tempfile.gettempdir(), path)}'
     elif listen_on.startswith('tcp:') or listen_on.startswith('tcp6:'):
         if from_config_file:  # use a random port
-            listen_on = ':'.join(listen_on.split(':', 2)[:2]) + ':0'
+            # Strip only the trailing port, IPv6 hosts contain colons themselves
+            protocol, address = listen_on.split(':', 1)
+            listen_on = f'{protocol}:{re.sub(r":[^]:]*$", "", address)}:0'
     return listen_on
 
 
@@ -672,41 +677,43 @@ def set_locale() -> None:
             set_LANG_in_default_env(old_lang)
 
 
-def kitty_main(called_from_panel: bool = False) -> int:
+def kitty_main(called_from_panel: bool = False, for_connect: bool = False) -> int:
     running_in_kitty(True)
 
     args = sys.argv[1:]
-    record_process_state(tuple(args))
+    # the subcommand is needed to run kitty again, when restoring after a logout
+    record_process_state(('+connect', *args) if for_connect else tuple(args))
     try:
         cwd_ok = os.path.isdir(os.getcwd())
     except Exception:
         cwd_ok = False
     if not cwd_ok:
         os.chdir(os.path.expanduser('~'))
-    cli_flags = None
-    if getattr(sys, 'cmdline_args_for_open', False):
-        usage: str | None = 'file_or_url ...'
-        appname: str | None = 'kitty +open'
-        msg: str | None = (
-            'Run kitty and open the specified files or URLs in it, using launch-actions.conf. For details'
-            ' see https://sw.kovidgoyal.net/kitty/open_actions/#scripting-the-opening-of-files-with-kitty-on-macos'
-            '\n\nAll the normal kitty options can be used.'
-        )
-    else:
-        if not called_from_panel:
-            cli_flags = getattr(sys, 'kitty_run_data', {}).get('cli_flags', None)
-        usage = msg = appname = None
-    cli_opts, rest = parse_args(args=args, result_class=CLIOptions, usage=usage, message=msg, appname=appname, preparsed_from_c=cli_flags)
-    if getattr(sys, 'cmdline_args_for_open', False):
-        setattr(sys, 'cmdline_args_for_open', rest)
-        cli_opts.args = []
-    else:
-        cli_opts.args = rest
-    if not called_from_panel and (cli_opts.connect or cli_opts.connect_type != 'auto'):
-        from .domain_startup import invalid_connect_args
+    connect_request: ConnectRequest | None = None
+    if for_connect:
+        from .domain_startup import parse_connect_cmdline
 
-        if err := invalid_connect_args(cli_opts):
-            raise SystemExit(err)
+        cli_opts, connect_request = parse_connect_cmdline(args)
+    else:
+        cli_flags = None
+        if getattr(sys, 'cmdline_args_for_open', False):
+            usage: str | None = 'file_or_url ...'
+            appname: str | None = 'kitty +open'
+            msg: str | None = (
+                'Run kitty and open the specified files or URLs in it, using launch-actions.conf. For details'
+                ' see https://sw.kovidgoyal.net/kitty/open_actions/#scripting-the-opening-of-files-with-kitty-on-macos'
+                '\n\nAll the normal kitty options can be used.'
+            )
+        else:
+            if not called_from_panel:
+                cli_flags = getattr(sys, 'kitty_run_data', {}).get('cli_flags', None)
+            usage = msg = appname = None
+        cli_opts, rest = parse_args(args=args, result_class=CLIOptions, usage=usage, message=msg, appname=appname, preparsed_from_c=cli_flags)
+        if getattr(sys, 'cmdline_args_for_open', False):
+            setattr(sys, 'cmdline_args_for_open', rest)
+            cli_opts.args = []
+        else:
+            cli_opts.args = rest
     if cli_opts.debug_startup:
         krd = getattr(sys, 'kitty_run_data', {})
         set_startup_timing(krd.get('launch_time', 0), krd.get('python_initialized_time', 0))
@@ -717,8 +724,8 @@ def kitty_main(called_from_panel: bool = False) -> int:
         if si_data:
             talk_fd = int(si_data)
 
-    # with --connect the session can be needed more than once
-    if cli_opts.detach or cli_opts.connect:
+    # with +connect the session can be needed more than once
+    if cli_opts.detach or connect_request is not None:
         if cli_opts.session == '-':
             from .session import PreReadSession
 
@@ -763,7 +770,7 @@ def kitty_main(called_from_panel: bool = False) -> int:
     try:
         with setup_profiling():
             # Avoid needing to launch threads to reap zombies
-            first_window_exit_code = run_app(opts, cli_opts, bad_lines, talk_fd)
+            first_window_exit_code = run_app(opts, cli_opts, bad_lines, talk_fd, connect_request)
     finally:
         glfw_terminate()
         cleanup_ssh_control_masters()
@@ -771,7 +778,7 @@ def kitty_main(called_from_panel: bool = False) -> int:
     return 0 if first_window_exit_code is None else first_window_exit_code.wait_for_exit()
 
 
-def main(called_from_panel: bool = False) -> None:
+def main(called_from_panel: bool = False, for_connect: bool = False) -> None:
     try:
         if is_macos and launched_by_launch_services and not called_from_panel:
             with suppress(OSError):
@@ -781,7 +788,7 @@ def main(called_from_panel: bool = False) -> None:
                 # the config and re-run
                 os.execl(kitten_exe(), kitten_exe(), 'quick-access-terminal')
             set_use_os_log(True)
-        exit_code = kitty_main(called_from_panel)
+        exit_code = kitty_main(called_from_panel, for_connect)
     except Exception:
         import traceback
 

@@ -39,7 +39,7 @@ class TestSessions(BaseTest):
 
     def test_remembered_window_position(self) -> None:
         from kitty.boss import Boss
-        from kitty.fast_data_types import WINDOW_MAXIMIZED, WINDOW_NORMAL
+        from kitty.fast_data_types import WINDOW_FULLSCREEN, WINDOW_MAXIMIZED, WINDOW_NORMAL
 
         geometry = ((0, 0, 1920, 1080),)
         # lists, as the cached values are loaded from JSON
@@ -108,6 +108,7 @@ class TestSessions(BaseTest):
 
         maximized = cached | {'window-state': 'maximized'}
         self.ae(state(cached=maximized), WINDOW_MAXIMIZED)
+        self.ae(state(cached=cached | {'window-state': 'fullscreen'}), WINDOW_FULLSCREEN)
         self.ae(state(cached=maximized, window_state='normal'), WINDOW_NORMAL)
         self.assertIsNone(state(cached=maximized, others=os_window(False)))
         self.assertIsNone(state(next(parse_session('os_window_size 80c 24c\nlaunch', self.set_options())), cached=maximized))
@@ -126,7 +127,7 @@ class TestSessions(BaseTest):
                 patch('kitty.boss.glfw_get_monitor_workarea', return_value=geometry),
                 patch('kitty.boss.cocoa_set_menubar_title'),
             ):
-                Boss.on_os_window_closed(cast(Any, boss), 1, 120, 340, 640, 400, False, is_layer_shell)
+                Boss.on_os_window_closed(cast(Any, boss), 1, 120, 340, 640, 400, False, False, is_layer_shell)
             return boss.cached_values.get('window-pos'), boss.cached_values.get('monitor-geometry')
 
         self.ae(remembered(), ((120, 340), geometry))
@@ -135,6 +136,36 @@ class TestSessions(BaseTest):
         self.ae(remembered(enabled=False), (None, None))
         self.ae(remembered(wayland=True), (None, None))
         self.ae(remembered(is_layer_shell=True), (None, None))
+
+    def test_remembering_window_state(self) -> None:
+        from kitty.boss import Boss
+
+        def remembered(was_maximized: bool = False, was_fullscreen: bool = False, is_layer_shell: bool = False) -> Any:
+            self.set_options()
+            boss = SimpleNamespace(cached_values={}, os_window_map={1: None}, window_id_map={}, os_window_death_actions={})
+            with patch('kitty.boss.cocoa_set_menubar_title'):
+                Boss.on_os_window_closed(cast(Any, boss), 1, 120, 340, 640, 400, was_maximized, was_fullscreen, is_layer_shell)
+            return boss.cached_values.get('window-state')
+
+        self.ae(remembered(), 'normal')
+        self.ae(remembered(was_maximized=True), 'maximized')
+        self.ae(remembered(was_fullscreen=True), 'fullscreen')
+        # maximized before being made fullscreen
+        self.ae(remembered(was_maximized=True, was_fullscreen=True), 'fullscreen')
+        self.assertIsNone(remembered(was_fullscreen=True, is_layer_shell=True))
+
+    def test_start_as_window_state(self) -> None:
+        from kitty.cli import parse_args
+        from kitty.cli_stub import CLIOptions
+        from kitty.os_window_size import window_state_from_cli
+
+        def state(*args: str) -> str | None:
+            return window_state_from_cli(parse_args(args=list(args), result_class=CLIOptions)[0].start_as)
+
+        self.assertIsNone(state())
+        # an explicit normal must override the remembered and session states
+        self.ae(state('--start-as=normal'), 'normal')
+        self.ae(state('--start-as=fullscreen'), 'fullscreen')
 
     def test_session_os_window_geometry(self) -> None:
         from kitty.fast_data_types import WINDOW_FULLSCREEN, WINDOW_MAXIMIZED, WINDOW_NORMAL
@@ -541,7 +572,7 @@ class TestSessions(BaseTest):
         )
         # the window that is created when there are none
         self.ae(domains_in('new_tab x\ndomain local: mail'), [('local:', 'mail')])
-        # the domain given to --connect applies to everything for which the file does not say otherwise
+        # the domain given to +connect applies to everything for which the file does not say otherwise
         text = 'launch\nlaunch --domain=!\ndomain !\nlaunch\nnew_tab\nlaunch\nnew_os_window\nlaunch\nnew_tab empty'
         found = [
             [(getattr(w.launch_spec, 'opts', SimpleNamespace(domain='')).domain or '', w.domain_window.group) for t in s.tabs for w in t.windows]

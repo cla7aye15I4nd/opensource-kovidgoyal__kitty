@@ -87,6 +87,21 @@ class TestRemoteControl(BaseTest):
                 for close in closers:
                     close()
 
+    def test_listen_on_random_port_from_config(self):
+        from kitty.main import expand_listen_on
+        from kitty.utils import parse_address_spec
+
+        for spec, host in (
+            ('tcp:localhost:1234', 'localhost'),
+            ('tcp:localhost', 'localhost'),
+            ('tcp:127.0.0.1:0', '127.0.0.1'),
+            ('tcp6:[::1]:0', '::1'),
+            ('tcp6:[::1]', '::1'),
+            ('tcp:[::1]:1234', '::1'),
+            ('tcp6:::1:0', '::1'),
+        ):
+            self.ae(parse_address_spec(expand_listen_on(spec, True, {}))[1], (host, 0), spec)
+
     def test_set_font_size_mapping(self):
         from kitty.boss import Boss as KittyBoss
         from kitty.rc.base import RemoteControlErrorWithoutTraceback
@@ -768,6 +783,95 @@ class TestRemoteControl(BaseTest):
 
         setter.assert_called_once_with(11, '')
 
+    def test_match_tabs_by_window_fields(self):
+        from types import SimpleNamespace
+
+        from kitty.boss import Boss as KittyBoss
+        from kitty.search_query_parser import ParseException
+        from kitty.tabs import Tab
+        from kitty.window import Window as KittyWindow
+
+        # Stand-ins that run the real matching code without a running kitty
+        class W:
+            matches = KittyWindow.matches
+            matches_query = KittyWindow.matches_query
+
+            def __init__(self, tab: 'T', id: int, cwd: str, cmdline: list[str]) -> None:
+                self.id = id
+                self.child = SimpleNamespace(current_cwd=cwd, cwd=cwd, root_pid=100 + id, cmdline=cmdline, environ={})
+                self.child_title, self.override_title = cmdline[0], None
+                self.user_vars: dict[str, str] = {}
+                self.tabref = lambda: tab
+
+        class T:
+            matches_query = Tab.matches_query
+
+            def __init__(self, id: int, title: str) -> None:
+                self.id, self.effective_title = id, title
+                self.windows: list[W] = []
+
+            def __iter__(self):
+                return iter(self.windows)
+
+        class B:
+            match_tabs = KittyBoss.match_tabs
+            match_windows = KittyBoss.match_windows
+            active_session = ''
+
+        tabs: list[T] = []
+        windows: list[W] = []
+        for title, specs in (
+            ('split', (('/tmp', ['bash']), ('/home/u', ['vim', 'notes']))),
+            ('code', (('/src', ['vim', 'a.py']),)),
+            ('logs', (('/var/log', ['htop']),)),
+        ):
+            tab = T(len(tabs) + 1, title)
+            for cwd, cmdline in specs:
+                tab.windows.append(W(tab, len(windows) + 1, cwd, cmdline))
+                windows.append(tab.windows[-1])
+            tabs.append(tab)
+
+        boss = B()
+        boss.all_tabs, boss.all_windows = tabs, windows
+        boss.window_id_map = {w.id: w for w in windows}
+        boss.active_tab = tabs[0]
+        boss.active_tab_manager = SimpleNamespace(tabs=tabs, active_tab=tabs[0], nth_active_tab=lambda n: tabs[n])
+        boss.os_window_map = {1: boss.active_tab_manager}
+
+        def matched(query: str) -> list[str]:
+            return sorted(t.effective_title for t in boss.match_tabs(query))
+
+        with patch('kitty.boss.current_focused_os_window_id', return_value=1), patch('kitty.boss.most_recent_session', return_value=''):
+            for query, expected in (
+                # any window of a tab can match, not only the first one
+                ('cwd:/tmp', ['split']),
+                ('pid:102', ['split']),
+                ('cmdline:notes', ['split']),
+                ('cmdline:vim', ['code', 'split']),
+                # inside boolean expressions
+                ('title:code or cwd:/tmp', ['code', 'split']),
+                ('cwd:/tmp or title:code', ['code', 'split']),
+                ('pid:101 or pid:104', ['logs', 'split']),
+                ('not cwd:/tmp', ['code', 'logs']),
+                ('index:1 and cmdline:vim', ['code']),
+                ('recent:2 or cwd:/tmp', ['logs', 'split']),
+                # each term can be matched by a different window of the tab
+                ('cwd:/tmp and cmdline:vim', ['split']),
+                ('(cwd:/home or cwd:/src) and not cmdline:bash', ['code']),
+                # non-numeric index and recent match nothing
+                ('index:x or title:logs', ['logs']),
+                ('recent:x or title:logs', ['logs']),
+                ('recent:x', []),
+                # when no tab matches, fall back to matching windows
+                ('title:htop', ['logs']),
+                ('cwd:/home and not cmdline:bash', ['split']),
+            ):
+                with self.subTest(query=query):
+                    self.ae(matched(query), expected)
+            # index is not a window field, so the fallback rejects it
+            with self.assertRaises(ParseException):
+                matched('index:x')
+
     def test_send_key_excludes_active_window(self):
         windows = [Window(1, 11), Window(2, 11)]
         boss = Boss(windows)
@@ -796,6 +900,113 @@ class TestRemoteControl(BaseTest):
                             mock.assert_called_once_with(*keys)
                         else:
                             mock.assert_not_called()
+
+    def test_send_text_bracketed_paste(self):
+        import base64
+
+        cmd = command_for_name('send-text')
+
+        class PasteWindow(Window):
+            def __init__(self, id: int, in_bracketed_paste_mode: bool):
+                super().__init__(id, 11)
+                self.screen = Mock(in_bracketed_paste_mode=in_bracketed_paste_mode)
+                self.encoded_key = Mock(return_value=b'key')
+                self.written: list[bytes] = []
+
+            def write_to_child(self, data: bytes) -> None:
+                self.written.append(data)
+
+        def send(bracketed_paste: str, *modes: bool, data: str = 'text:hi') -> list[list[bytes]]:
+            windows = [PasteWindow(i + 1, mode) for i, mode in enumerate(modes)]
+            payload = {'match': 'all', 'data': data, 'bracketed_paste': bracketed_paste}
+            cmd.response_from_kitty(Boss(cast(list[Window], windows)), None, PayloadGetter(cmd, payload))
+            return [w.written for w in windows]
+
+        pasted = b'\x1b[200~hi\x1b[201~'
+        # every window gets the text wrapped exactly once
+        self.ae(send('enable', True, True, True), [[pasted]] * 3)
+        self.ae(send('enable', False, False), [[pasted]] * 2)
+        # auto only wraps for windows that have turned on bracketed paste mode
+        self.ae(send('auto', True, False, True), [[pasted], [b'hi'], [pasted]])
+        self.ae(send('auto', False, True, False), [[b'hi'], [pasted], [b'hi']])
+        self.ae(send('disable', True, False), [[b'hi'], [b'hi']])
+        # empty data is not turned into an empty paste
+        self.ae(send('enable', True, False, data='base64:'), [[b'']] * 2)
+        # the bracketed paste end sequence is removed from the pasted text
+        self.ae(send('enable', True, True, data='text:a\x1b[201~b'), [[b'\x1b[200~ab\x1b[201~']] * 2)
+        # key events are never wrapped
+        key = 'kitty-key:' + base64.standard_b64encode(b'\x1b[97u').decode()
+        self.ae(send('enable', True, True, data=key), [[b'key']] * 2)
+
+    def test_send_text_single_paste(self):
+        from base64 import standard_b64decode, standard_b64encode
+
+        from kitty.boss import Boss as KittyBoss
+        from kitty.rc.base import StreamError, parse_subcommand_cli
+        from kitty.remote_control import abort_active_streams_from, active_streams, handle_cmd, parse_rc_args
+
+        self.set_options()
+        cmd = command_for_name('send-text')
+        buffers = cmd.stream_in_flight.buffers
+        written: list[bytes] = []
+        window = Mock(id=1, screen=Mock(in_bracketed_paste_mode=True), write_to_child=written.append)
+        boss = cast(KittyBoss, Boss([window]))
+
+        def cleanup() -> None:
+            for peer_id in (7, 8):
+                abort_active_streams_from(peer_id=peer_id)
+            cmd.failed_pastes.clear()
+
+        self.addCleanup(cleanup)
+
+        def send(data: bytes, stream_id: str = '', peer_id: int = 7) -> None:
+            payload = {'match': 'all', 'data': 'base64:' + standard_b64encode(data).decode(), 'bracketed_paste': 'auto'}
+            if stream_id:
+                payload['stream_id'] = stream_id
+            handle_cmd(boss, None, {'cmd': 'send-text', 'version': [0, 26, 0], 'payload': payload, 'no_response': True}, peer_id, None)
+
+        # interleaved pastes are each written once, sanitized as a whole, with
+        # neither characters nor end sequences split between chunks mattering
+        send(b'a\x1b[20', 'a')
+        send(b'b\xc3', 'b', 8)
+        send(b'1~c', 'a')
+        send(b'\xa9', 'b', 8)
+        self.ae(written, [])
+        send(b'', 'a')
+        send(b'', 'b', 8)
+        self.ae(written, [b'\x1b[200~ac\x1b[201~', b'\x1b[200~b\xc3\xa9\x1b[201~'])
+        self.ae(buffers, {})
+        self.assertNotIn('a', active_streams)
+
+        # data from a sender that goes away is discarded
+        written.clear()
+        send(b'x', 'gone')
+        abort_active_streams_from(peer_id=7)
+        self.ae(buffers, {})
+
+        # a paste that is too large is not partially delivered
+        with patch.object(type(cmd.stream_in_flight), 'max_stream_data', 4):
+            send(b'1234', 'big')
+            with self.assertRaises(StreamError):
+                handle_cmd(boss, None, {'cmd': 'send-text', 'version': [0, 26, 0], 'payload': {'data': 'text:5', 'stream_id': 'big'}}, 7, None)
+            send(b'tail', 'big')
+            send(b'', 'big')
+        self.ae(written, [])
+        self.ae(buffers, {})
+        self.assertNotIn('big', active_streams)
+
+        # the client only uses a stream when the data needs more than one command
+        def payloads(*args: str) -> list[tuple[str, bytes]]:
+            opts, items = parse_subcommand_cli(cmd, ['send-text', *args])
+            return [(x.get('stream_id', ''), standard_b64decode(x['data'].partition(':')[2])) for x in cmd.message_to_kitty(global_opts, opts, items)]
+
+        global_opts = parse_rc_args(['@'])[0]
+        self.ae(payloads('--bracketed-paste=enable', 'hi'), [('', b'hi')])
+        chunked = payloads('--bracketed-paste=enable', 'x' * 1500)
+        sid = chunked[0][0]
+        self.assertTrue(sid)
+        self.ae(chunked, [(sid, b'x' * 1024), (sid, b'x' * 476), (sid, b'')])
+        self.ae(payloads('x' * 1500), [('', b'x' * 1024), ('', b'x' * 476)])
 
     def test_set_colors_transparent_background_colors(self):
         from kitty.fast_data_types import Color
