@@ -261,6 +261,9 @@ Detailed list of changes
   listen on all network interfaces; programs could hang kitty using shared
   memory images or spoof their name in the clipboard permission dialog
 
+- X11: Fix startup hanging when a window opens on a hidden workspace
+  while unrelated X11 events keep arriving (:pull:`11229`)
+
 - Window state: :opt:`remember_window_size` now also remembers fullscreen and
   :option:`kitty --start-as`:code:`=normal` overrides it. Fix various problems
   with restoring the size, position and fullscreen state of OS windows on macOS
@@ -298,9 +301,10 @@ Detailed list of changes
   ``@``, ``copy`` of ``~/`` paths and an absolute :opt:`kitten-ssh.remote_dir`
   (:pull:`11018`, :pull:`11201`, :pull:`11203`)
 
-- diff kitten: Fix searching, copying selected text, detection of renamed files
-  and highlighting of changes within lines (:pull:`11186`, :pull:`11189`,
-  :pull:`11193`)
+- diff kitten: Fix searching, copying selected text, detection of renamed files,
+  highlighting of changes within lines, comparing symlinks to directories and
+  failing on directory trees containing broken symlinks or symlinks to
+  directories (:pull:`11186`, :pull:`11189`, :pull:`11193`, :pull:`11228`)
 
 - Fix various smaller problems in the hints, icat, themes, choose-fonts,
   choose-files, hyperlinked_grep and edit-in-kitty kittens and in line editing
@@ -320,6 +324,9 @@ Detailed list of changes
   integration problems with multi-line prompts and cloning, and environment and
   working directory settings for background processes (:pull:`11004`,
   :pull:`11194`, :pull:`11206`)
+
+- :ac:`save_as_session`: Document that with ``--use-foreground-process``, output
+  from a running program can change which command is saved
 
 
 0.51.1 [2026-11-23]
