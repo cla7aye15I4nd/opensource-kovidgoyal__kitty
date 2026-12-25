@@ -308,8 +308,8 @@ Detailed list of changes
   (:pull:`11186`, :pull:`11189`, :pull:`11193`, :pull:`11228`)
 
 - Fix various smaller problems in the hints, icat, themes, choose-fonts,
-  choose-files, hyperlinked_grep and edit-in-kitty kittens and in line editing
-  in kittens
+  choose-files, hyperlinked_grep, unicode_input and edit-in-kitty kittens and in
+  line editing in kittens
 
 - :doc:`Open actions <open_actions>`: ``fragment_matches`` is now case sensitive,
   like ``url``, and semicolons in URL paths are preserved (:pull:`11165`)
@@ -338,6 +338,12 @@ Detailed list of changes
   submodules and :file:`.gitignore` files in sub directories, do not apply the
   rules of a repository inside repositories nested in it, and allow negated
   patterns to override the rules from other ignore files (:pull:`11231`)
+
+- Linux: Fix italic glyphs that extend to the left of their cell, such as ``m``
+  in some fonts, having too much of their left edge cut off
+
+- Fix the right edge of some glyphs being cut off in right aligned or centered
+  fractionally scaled text
 
 
 0.51.1 [2026-11-23]
