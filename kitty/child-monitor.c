@@ -543,6 +543,15 @@ wakeup(ChildMonitor *self, PyObject *args UNUSED) {
 }
 
 static PyObject *
+num_of_free_child_slots(ChildMonitor *self, PyObject *args UNUSED) {
+#define num_of_free_child_slots_doc "num_of_free_child_slots() -> The number of times add_child() can be called before there are too many children"
+    children_mutex(lock);
+    size_t used = self->count + add_queue_count;
+    children_mutex(unlock);
+    return PyLong_FromSize_t(used < MAX_CHILDREN ? MAX_CHILDREN - used : 0);
+}
+
+static PyObject *
 add_child(ChildMonitor *self, PyObject *args) {
 #define add_child_doc "add_child(id, pid, fd, screen) -> Add a child. pid must be zero if the program is run by the daemon of a domain."
     children_mutex(lock);
@@ -3338,9 +3347,9 @@ send_response_to_peer(id_type peer_id, const char *msg, size_t msg_sz, bool is_a
 
 // Boilerplate {{{
 static PyMethodDef methods[] = {
-    METHOD(add_child, METH_VARARGS) METHOD(inject_peer, METH_VARARGS) METHOD(fail_next_accepts, METH_O) METHOD(needs_write, METH_VARARGS)
-        METHOD(start, METH_NOARGS) METHOD(wakeup, METH_NOARGS) METHOD(shutdown_monitor, METH_NOARGS) METHOD(main_loop, METH_NOARGS)
-            METHOD(mark_for_close, METH_VARARGS) METHOD(resize_pty, METH_VARARGS) METHODB(handled_signals, METH_NOARGS),
+    METHOD(add_child, METH_VARARGS) METHOD(num_of_free_child_slots, METH_NOARGS) METHOD(inject_peer, METH_VARARGS) METHOD(fail_next_accepts, METH_O)
+        METHOD(needs_write, METH_VARARGS) METHOD(start, METH_NOARGS) METHOD(wakeup, METH_NOARGS) METHOD(shutdown_monitor, METH_NOARGS)
+            METHOD(main_loop, METH_NOARGS) METHOD(mark_for_close, METH_VARARGS) METHOD(resize_pty, METH_VARARGS) METHODB(handled_signals, METH_NOARGS),
     METHOD(set_wakeup_fd, METH_VARARGS) METHOD(parse_input_once, METH_NOARGS){"set_iutf8_winid", (PyCFunction)pyset_iutf8, METH_VARARGS, ""},
     {NULL} /* Sentinel */
 };

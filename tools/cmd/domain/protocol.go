@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/kovidgoyal/kitty/kittens/ssh"
 	"io"
 	"net"
 	"os"
@@ -251,10 +252,13 @@ type NewWindowArgs struct {
 	UnmodifiedArgv []string `json:"unmodified_argv,omitempty"`
 	// The full environment of the program, as KEY=VALUE. The daemon sets the
 	// variables that are for communicating with kitty, see remote_control.go.
-	Env               []string     `json:"env"`
-	Cwd               string       `json:"cwd"`
-	Size              WindowSize   `json:"size"`
-	Scrollback        uint         `json:"scrollback"`
+	Env        []string   `json:"env"`
+	Cwd        string     `json:"cwd"`
+	Size       WindowSize `json:"size"`
+	Scrollback uint       `json:"scrollback"`
+	// The maximum size in bytes of the history of lines that no longer fit in
+	// the scrollback, zero for none. See scrollback_pager_history_size in kitty.conf.
+	PagerHistorySize  uint         `json:"pager_history_size,omitempty"`
 	CloseOnChildDeath bool         `json:"close_on_child_death"`
 	Terminal          TerminalInfo `json:"terminal"`
 	TakeControl       bool         `json:"take_control"`
@@ -274,8 +278,14 @@ type NewWindowArgs struct {
 // only the changes to it, those without an = remove the variable. When Argv is
 // empty the login shell of the user is run. An empty Cwd is the home directory.
 type RemoteArgs struct {
-	// The value of the shell_integration option of the client, for shells
+	// The value of the shell_integration option of the client or of its settings for the domain, for shells
 	ShellIntegration string `json:"shell_integration"`
+	// The shell to use instead of the login shell of the user
+	LoginShell string `json:"login_shell,omitempty"`
+	// Changes to the environment of the daemon, those in NewWindowArgs.Env take precedence
+	DomainEnv []ssh.DomainEnvVar `json:"domain_env,omitempty"`
+	// The directory to use when Cwd is empty, ignored if it is not a directory
+	DefaultCwd string `json:"default_cwd,omitempty"`
 	// Run a shell in the window once the program ends
 	Hold bool `json:"hold"`
 	// A command for the login shell to run when it starts

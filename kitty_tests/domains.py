@@ -7,9 +7,12 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from contextlib import suppress
+from functools import partial
 from glob import glob
+from types import SimpleNamespace
 
 from kitty.constants import kitty_exe
 
@@ -426,6 +429,16 @@ esac
 ''')
 os.chmod(podman, 0o700)
 os.environ.update({'TDIR': tdir, 'KITTY_PID': '1', 'PATH': os.path.dirname(podman) + os.pathsep + os.environ['PATH']})
+# a file to copy into the container
+os.environ['KITTY_CONFIG_DIRECTORY'] = domains.config_dir = tdir
+source, copied = os.path.join(tdir, 'source'), os.path.join(tdir, 'home/sub/copied')
+with open(source, 'w') as f:
+    f.write('contents')
+with open(os.path.join(tdir, 'domains.conf'), 'w') as f:
+    f.write(f'domain podman://*\\ncopy --dest sub/copied {source}\\ncopy /does/not/exist\\nenv FROM_CONF=$IMAGE_VAR-z\\n')
+notifications = []
+domains.log_error = lambda *a: None  # the problems are also logged
+boss.notification_manager = SimpleNamespace(send_domain_problem_notification=lambda *a: notifications.append(a))
 
 def set_state(x):
     with open(os.path.join(tdir, 'state'), 'w') as f:
@@ -444,17 +457,31 @@ kitty = Kitty()
 
 # it is started when the user connects
 set_state('exited')
-w = kitty.new_window('echo "<$IMAGE_VAR|$KITTY_DOMAIN|$PATH>"; exec sleep 100', runs_default_shell=False)
+w = kitty.new_window('echo "<$IMAGE_VAR|$KITTY_DOMAIN|$PATH>[$FROM_CONF]"; exec sleep 100', runs_default_shell=False)
 w.tabref = Tab
 wait_for_start(w, '>')  # after starting the container
 assert message(w).startswith('<y|local:a b|/from/image:/usr/bin:/bin'), text(w)
+assert '[y-z]' in message(w), text(w)  # env from domains.conf
 assert commands() == ['exec', 'inspect', 'start', 'exec']
 assert glob(os.path.join(tdir, 'home/.local/share/kitty-domain/own/kitten'))
 pid = w.child.root_pid
+with open(copied) as f:
+    assert f.read() == 'contents'
+assert len(notifications) == 1 and '/does/not/exist' in notifications[0][2], notifications
 
-def lose_connection():
+def exec_pid():
     with open(os.path.join(tdir, 'exec-pid')) as f:
-        os.kill(int(f.read()), 9)
+        return int(f.read() or 0)
+def lose_connection():
+    os.kill(exec_pid(), 9)
+
+# files are not copied when connecting again without the user
+os.unlink(copied)
+previous = exec_pid()
+lose_connection()
+wait_for(lambda: exec_pid() not in (0, previous) and w.child.state is State.attached and not w.child.is_disconnected, 'automatic reconnection')
+assert not os.path.exists(copied)
+commands()
 def failed_to_connect(reason):
     e = w.child.connection_error
     return e is not None and e.code == domains.NEEDS_USER and reason in str(e)
@@ -472,6 +499,7 @@ set_state('exited')
 press_enter(w)
 wait_for(lambda: w.child.state is State.attached and not w.child.is_disconnected and '<y|' in text(w), 'reconnection')
 assert w.child.root_pid == pid and 'start' in commands()
+assert os.path.exists(copied)  # as the user asked to connect
 
 # shells are not login shells
 shell = kitty.new_window('', runs_default_shell=True)
@@ -1453,7 +1481,6 @@ class TestDomains(BaseTest):
             MAX_UNANSWERED_REQUESTS,
             Domain,
             limited_screen_size,
-            ssh_cmdline_for_domain,
             wait_status_from,
         )
         from kitty.launch import get_env, parse_launch_args, remote_domain_for_launch
@@ -1462,14 +1489,6 @@ class TestDomains(BaseTest):
 
         save_options = SaveAsSessionOptions()
         save_options.use_foreground_process = True
-        for address, expected in {
-            'ssh://h': ['ssh', '--', 'h'],
-            'ssh://a%40b@h:22/x%20y -J "a b"': ['ssh', '-J', 'a b', '-p', '22', '--', 'a@b@h'],
-            'ssh://u@[::1]:2/x': ['ssh', '-p', '2', '--', 'u@::1'],
-            'ssh://[::1]': ['ssh', '--', '::1'],
-        }.items():
-            self.ae(ssh_cmdline_for_domain(address), expected)
-
         self.ae([wait_status_from(x) for x in (3, -1, 2**40, 'x')], [3 << 8, 0, 255 << 8, 0])
         d = Domain('ssh://flood')
         answers: list[str] = []
@@ -1512,18 +1531,72 @@ class TestDomains(BaseTest):
             self.assertNotIn('BASH_ENV', kw['env'])
         with patch('kitty.window.get_boss') as boss:
             Window.handle_remote_file(window, 'h', '/file')
-            args = boss().run_kitten.call_args.args
-            self.ae(json.loads(args[-1])[:3], ['ssh', 'me@h', 23])
+            self.ae(json.loads(boss().run_kitten.call_args.args[-1])[1:], ['ssh://me@h:23'])
             child.remote_domain = 'podman://c'
             Window.handle_remote_file(window, 'h', '/file')
             self.ae(json.loads(boss().run_kitten.call_args.args[-1])[1:], ['podman://c'])
             # containers can have the same hostname as this computer
             window.open_url_handler, window.handle_remote_file = None, Mock()
-            for netloc in ('', 'localhost', get_hostname()):
-                Window.open_url(window, f'file://{netloc}/a%20b', 1)
-                self.ae(window.handle_remote_file.call_args.args[1], '/a b')
-            self.ae(window.handle_remote_file.call_count, 3)
+            window.handle_remote_file_url = partial(Window.handle_remote_file_url, window)
+            window.text_source_window_id, window.text_source_domain = 0, ''
+            window.window_for_files = partial(Window.window_for_files, window)
+            # hyperlinks and URLs in the text
+            for hyperlink_id in (1, 0):
+                for netloc in ('', 'localhost', get_hostname()):
+                    window.handle_remote_file.reset_mock()
+                    Window.open_url(window, f'FILE://{netloc}/a%20b', hyperlink_id)
+                    self.ae(window.handle_remote_file.call_args.args[1], '/a b')
             boss().open_url.assert_not_called()
+            # text that does not say it is a file is not treated as one
+            window.handle_remote_file.reset_mock()
+            for url in ('/a/b:12', 'https://h/a'):
+                Window.open_url(window, url, 0)
+                self.ae(boss().open_url.call_args.args[0], url)
+            window.handle_remote_file.assert_not_called()
+            boss().open_url.reset_mock()
+
+            # A window on this computer showing the text of a window in a domain, such as a history pager
+            def fake_window(wid, domain):
+                ans = SimpleNamespace(
+                    id=wid, child=SimpleNamespace(remote_domain=domain), text_source_window_id=0, text_source_domain='',
+                    screen=SimpleNamespace(last_reported_cwd=b''), handle_remote_file=Mock(), open_url_handler=None,
+                )  # fmt: skip
+                for name in ('set_text_source', 'window_for_files', 'handle_remote_file_url', 'handle_remote_path'):
+                    setattr(ans, name, partial(getattr(Window, name), ans))
+                return ans
+
+            source, pager, second_pager = fake_window(1, 'podman://c'), fake_window(2, ''), fake_window(3, '')
+            pager.set_text_source(source)
+            second_pager.set_text_source(pager)
+            boss().window_id_map = {1: source, 2: pager, 3: second_pager}
+            for hyperlink_id, w in ((1, pager), (0, pager), (1, second_pager)):
+                source.handle_remote_file.reset_mock()
+                Window.open_url(w, 'file:///a', hyperlink_id, is_remote=False)
+                source.handle_remote_file.assert_called_once_with('', '/a')
+
+            def path_opens(path, expected):
+                source.handle_remote_file.reset_mock()
+                self.assertTrue(pager.handle_remote_path(path))
+                self.ae([c.args[1] for c in source.handle_remote_file.call_args_list], expected)
+
+            path_opens('/a/b', ['/a/b'])
+            path_opens('b', [])  # the directory is not known
+            source.screen.last_reported_cwd = b'file://h/x/y'
+            path_opens('b', ['/x/y/b'])
+            path_opens('~/b', [])
+            # once the window in the domain is closed, nothing is opened
+            del boss().window_id_map[1]
+            source.handle_remote_file.reset_mock()
+            Window.open_url(pager, 'file:///a', 1)
+            self.assertTrue(pager.handle_remote_path('/a'))
+            boss().open_url.assert_not_called()
+            pager.handle_remote_file.assert_not_called()
+            # text from a window on this computer
+            local = fake_window(4, '')
+            pager.set_text_source(local)
+            boss().window_id_map[4] = local
+            self.assertFalse(pager.handle_remote_path('/a'))
+            self.assertFalse(pager.handle_remote_file_url('file:///a'))
             boss().run_kitten.reset_mock()
             child.foreground_processes = processes(['ssh', 'x'])
             Window.handle_remote_file(window, 'x', '/file')
@@ -1560,6 +1633,8 @@ class TestDomains(BaseTest):
             self.ae(glob(pattern), [])
 
     def test_domain_terminal_info(self):
+        from unittest.mock import patch
+
         from kitty.domains import terminal_info
         from kitty.terminfo import get_capabilities, queryable_capability_values
 
@@ -1573,6 +1648,122 @@ class TestDomains(BaseTest):
             q = name.encode().hex()
             expected = f'1+r{q}' + (f'={val.encode().hex()}' if val else '')
             self.ae(tuple(get_capabilities(q, opts)), (expected,), name)
+        # the colors of the domain, for its default background
+        with patch('kitty.domains.glfw_get_system_color_theme', return_value='no_preference'):
+            t = terminal_info({'no_preference': {'background': 0xEEEEEE}})
+        self.ae((t['colors']['background'], t['color_scheme']), (0xEEEEEE, '?997;2n'))
+
+    def test_domain_colors_from_config(self):
+        from unittest.mock import patch
+
+        from kitty.domains import Domains
+        from kitty.fast_data_types import set_boss
+
+        self.set_options()
+        applied, pids, problems = [], [], []
+        window = SimpleNamespace(color_domain='local:x', apply_domain_colors=lambda: applied.append(domains.color_schemes['local:x']))
+        boss = SimpleNamespace(
+            all_windows=(window,),
+            monitor_pid=lambda pid, callback: pids.append((pid, callback)),
+            notification_manager=SimpleNamespace(send_domain_problem_notification=lambda *a: problems.append(a)),
+        )
+        domains = boss.domains = Domains()
+        set_boss(boss)
+        self.addCleanup(set_boss, None)
+
+        def wait():
+            pid, callback = pids.pop()
+            end = time.monotonic() + 20
+            while (r := os.waitpid(pid, os.WNOHANG))[0] == 0:
+                if time.monotonic() > end:
+                    os.kill(pid, signal.SIGKILL)
+                    os.waitpid(pid, 0)
+                    self.fail('Reading the colors timed out')
+                time.sleep(0.005)
+            callback(r[1], None)
+
+        with tempfile.TemporaryDirectory() as tdir, patch('kitty.domains.config_dir', tdir), patch.dict(os.environ, KITTY_CONFIG_DIRECTORY=tdir):
+
+            def write(name, text):
+                with open(os.path.join(tdir, name), 'w') as f:
+                    f.write(text)
+                return f.name
+
+            conf = write('domains.conf', f'color_scheme {write("t.conf", "background #010203")}\n')
+            self.ae(domains.colors_for('local:x'), {})
+            wait()
+            self.ae(applied.pop()['dark']['background'], 0x010203)
+            # as when reloading the config
+            write('t.conf', 'background #040506')
+            domains.on_config_reload()
+            wait()
+            self.ae(applied.pop()['light']['background'], 0x040506)
+            os.remove(conf)
+            domains.on_config_reload()
+            self.ae((applied.pop(), pids), ({}, []))
+            write('domains.conf', 'color_scheme /does/not/exist.conf\n')
+            with patch('kitty.domains.log_error'):
+                domains.on_config_reload()
+                wait()
+            self.ae((applied, len(problems)), ([], 1))
+            # more output than fits in a pipe, which is only read after the kitten exits
+            fake = write('kitten', '#!/bin/sh\nprintf "%2000000s" ""\nprintf \'{"dark": {"background": 7}}\'\n')
+            os.chmod(fake, 0o700)
+            with patch('kitty.domains.kitten_exe', return_value=fake):
+                domains.on_config_reload()
+                wait()
+            self.ae(applied.pop()['dark']['background'], 7)
+            # settings for programs are read once, then cached until the config is reloaded
+            got = []
+            write('domains.conf', 'cwd /a\n')
+            domains.with_program_settings('ssh://h', got.append)
+            domains.with_program_settings('ssh://h', got.append)
+            self.ae(got, [])
+            wait()
+            domains.with_program_settings('ssh://h', got.append)
+            self.ae(got, [{'cwd': '/a'}] * 3)
+            del got[:]
+            write('domains.conf', 'cwd /b\n')
+            domains.color_schemes.clear()
+            domains.on_config_reload()
+            domains.with_program_settings('ssh://h', got.append)
+            wait()
+            self.ae(got, [{'cwd': '/b'}])
+            # ssh domains also have settings from ssh.conf
+            os.remove(os.path.join(tdir, 'domains.conf'))
+            write('ssh.conf', 'cwd /c\n')
+            del got[:]
+            domains.on_config_reload()
+            domains.with_program_settings('ssh://h', got.append)
+            wait()
+            self.ae(got, [{'cwd': '/c'}])
+
+    def test_domain_copy_problems(self):
+        from unittest.mock import patch
+
+        from kitty.fast_data_types import set_boss
+
+        shown = []
+        set_boss(SimpleNamespace(notification_manager=SimpleNamespace(send_domain_problem_notification=lambda *a: shown.append(a))))
+        self.addCleanup(set_boss, None)
+        d, connections, results, request, respond = self.fake_domain()
+        request('list')
+        connection = connections[-1]
+        d.on_connection_opened(connection)
+
+        def problems(*messages):
+            d.on_message(json.dumps({'event': 'copy-problems', 'result': {'messages': messages}}).encode())
+
+        with patch('kitty.domains.log_error'):
+            problems('a\x1b]b', 'x' * 1000, *'cdefg')
+            problems('again')
+        self.ae(len(shown), 1)
+        self.ae(shown[0][2].split('\n'), ['a]b', 'x' * 300, 'c', 'd', 'e', 'and 2 more'])
+        # the daemon cannot cause them once connected
+        connection.has_shown_problems = False
+        respond(connection, 'hello')
+        problems('spoofed')
+        self.ae(len(shown), 1)
 
     def test_domain_address(self):
         from kitty.domains import address_of_domain, names_of_domain
@@ -1598,6 +1789,10 @@ class TestDomains(BaseTest):
             'podman://c': 'podman://c',
             'docker://u%3ag@a.b-c_1/a%20b/  --context x ': 'docker://u%3Ag@a.b-c_1/a%20b --context x',
             'distrobox://c/x --root': 'distrobox://c/x --root',
+            'toolbox://c/x -v': 'toolbox://c/x -v',
+            'k8s://web-0/x -n y': 'k8s://web-0/x -n y',
+            'incus://u@s:c/x -q': 'incus://u@s:c/x -q',
+            'lxd://c': 'lxd://c',
             'exec:a%20b  sudo x "a b" ': 'exec:a%20b sudo x "a b"',
             'exec: x': 'exec: x',
         }.items():
@@ -1607,7 +1802,9 @@ class TestDomains(BaseTest):
             'ssh://[::1', 'ssh://[::1]x', 'ssh://h/%zz', 'ssh://h/%0a', 'ssh://h/%ff', 'ssh://h -J "a',
         )  # fmt: skip
         bad_containers = (
-            'podman:c', 'podman://', 'podman://-c', 'podman://c:1', 'podman://@c', 'podman://c d\x01', 'docker://a@b@', 'distrobox://u@c', 'docker://c "a',
+            'podman:c', 'podman://', 'podman://-c', 'podman://c:1', 'podman://@c', 'podman://c d\x01', 'docker://a@b@', 'distrobox://u@c',
+            'toolbox://u@c', 'k8s://u@p', 'incus://-u@c',
+            'incus://a:b:c', 'lxd://s:', 'podman://s:c', 'docker://c "a',
             'exec:', 'exec:x', 'exec:x ""', 'exec:x "a', 'exec:%zz x', 'exec:%0a x',
         )  # fmt: skip
         for spec in ('local', 'x:y', 'unix:', 'unix:rel', 'local:a\nb', 'unix:@', 'tcp://h:1', *bad_ssh, *bad_containers):

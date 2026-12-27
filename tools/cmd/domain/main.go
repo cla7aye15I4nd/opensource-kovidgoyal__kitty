@@ -364,12 +364,64 @@ func EntryPoint(root *cli.Command) {
 		Type: "bool-set",
 		Help: "Whether the user can be asked for passwords and the like. If not, and ssh asks for them, the connection fails.",
 	})
-	parent.AddSubCommand(&cli.Command{
+	domain_name_option := cli.OptionSpec{
+		Name: "--domain-name",
+		Type: "list",
+		Help: "A name the domain has in :file:`kitty.conf`, for matching in :file:`domains.conf`.",
+	}
+	cc.Add(domain_name_option)
+	colors := parent.AddSubCommand(&cli.Command{
+		Name:             "colors",
+		Usage:            "address",
+		ShortDescription: "Used by kitty to get the colors of a domain from domains.conf",
+		HelpText:         "Output the colors of the domain with the specified address, as JSON.",
+		Hidden:           true,
+		Run: func(cmd *cli.Command, args []string) (int, error) {
+			opts := &colors_options{}
+			if err := cmd.GetOptionValues(opts); err != nil {
+				return 1, err
+			}
+			return run_colors_command(args, opts.DomainName)
+		},
+	})
+	colors.Add(domain_name_option)
+	settings := parent.AddSubCommand(&cli.Command{
+		Name:             "settings",
+		Usage:            "address",
+		ShortDescription: "Used by kitty to get the settings for programs from domains.conf",
+		HelpText:         "Output the settings for programs in the domain with the specified address, as JSON.",
+		Hidden:           true,
+		Run: func(cmd *cli.Command, args []string) (int, error) {
+			opts := &colors_options{}
+			if err := cmd.GetOptionValues(opts); err != nil {
+				return 1, err
+			}
+			return run_settings_command(args, opts.DomainName)
+		},
+	})
+	settings.Add(domain_name_option)
+	bridge := parent.AddSubCommand(&cli.Command{
 		Name:             "bridge",
 		Usage:            "[address]",
 		ShortDescription: "Used by kitty to connect to domains on this computer from other computers",
 		HelpText:         "Connect the :code:`kitten domain connector` at the other end of STDIN and STDOUT to a domain on this computer.",
 		Hidden:           true,
-		Run:              func(cmd *cli.Command, args []string) (int, error) { return run_bridge_command(args) },
+		Run: func(cmd *cli.Command, args []string) (int, error) {
+			opts := &struct{ CheckKitten string }{}
+			if err := cmd.GetOptionValues(opts); err != nil {
+				return 1, err
+			}
+			if opts.CheckKitten != "" {
+				if err := check_kitten(opts.CheckKitten); err != nil {
+					return 1, err
+				}
+				return 0, nil
+			}
+			return run_bridge_command(args)
+		},
+	})
+	bridge.Add(cli.OptionSpec{
+		Name: "--check-kitten",
+		Help: "Only check that the kitten at the specified path, which must be the one that is running, can be used in a container.",
 	})
 }

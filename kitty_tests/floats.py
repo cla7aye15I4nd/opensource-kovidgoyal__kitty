@@ -814,6 +814,7 @@ class TestFloats(BaseTest):
 
                     class RestoreBoss:
                         active_window_for_cwd = None
+                        ensure_room_for_child = Mock()
 
                         @property
                         def active_window(self) -> RealWindow | None:

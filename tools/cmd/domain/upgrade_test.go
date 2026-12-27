@@ -133,6 +133,8 @@ func TestDomainRestore(t *testing.T) {
 	args := func(a *NewWindowArgs) {
 		a.Terminal = TerminalInfo{DA1: "?1c", Colors: map[string]*uint32{"1": &red, "2": &red, "cursor": nil}, Protocols: []string{"x"}}
 		a.UnmodifiedArgv = []string{"orig"}
+		// so that lines are moved into the pager history
+		a.Scrollback, a.PagerHistorySize = 10, 4096
 	}
 	// ends in the middle of an escape code
 	running, conn := c.run(`i=0; while [ $i -lt 20 ]; do i=$((i+1)); echo "line $i"; done; printf '\033]2;one\a\033[22t\033]2;two\a\033[31mred\033[4'; read x`, args)
@@ -183,7 +185,12 @@ func TestDomainRestore(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := restored.groups["s"]
-	if !reflect.DeepEqual(s.layouts, x.groups["s"].layouts) || len(s.windows) != 2 {
+	// the daemon is still running, and removes its windows when the test ends
+	x.mu.Lock()
+	same_layouts := reflect.DeepEqual(s.layouts, x.groups["s"].layouts)
+	public_key := x.groups["s"].rc_keys.public
+	x.mu.Unlock()
+	if !same_layouts || len(s.windows) != 2 {
 		t.Errorf("Unexpected group: %+v", s)
 	}
 	if q := slices.Collect(maps.Keys(restored.children)); len(q) != 1 || q[0] != d.find_window(running).pid {
@@ -205,6 +212,13 @@ func TestDomainRestore(t *testing.T) {
 		if x, y := a.screen.WriteState(), b.screen.WriteState(); x != y {
 			t.Errorf("The screen changed from: %#v to: %#v", x, y)
 		}
+		// only the line endings differ for a screen that was resized
+		text := func(w *window) string {
+			return strings.ReplaceAll(string(w.screen.ScrollbackPagerHistory(false)), "\r", "")
+		}
+		if x, y := text(a), text(b); x != y || (uid == running && x == "") {
+			t.Errorf("The pager history changed from: %#v to: %#v", x, y)
+		}
 		if x, y := string(a.parser.Unfinished()), string(b.parser.Unfinished()); x != y {
 			t.Errorf("The unfinished escape code changed from: %#v to: %#v", x, y)
 		}
@@ -220,7 +234,7 @@ func TestDomainRestore(t *testing.T) {
 	if w := d.find_window(running); w.host.title != "two" || string(w.parser.Unfinished()) != "\x1b[4" || *w.host.terminal.Colors["2"] != blue || *w.host.terminal.Colors["1"] != red {
 		t.Errorf("Unexpected window: %+v", w.host)
 	}
-	if restored.groups["s"].rc_keys.public != x.groups["s"].rc_keys.public || state.Groups[0].Windows[0].RemoteControl == nil || !state.Groups[0].Windows[0].RemoteControl.Exists {
+	if s.rc_keys.public != public_key || state.Groups[0].Windows[0].RemoteControl == nil || !state.Groups[0].Windows[0].RemoteControl.Exists {
 		t.Errorf("Remote control was not restored: %+v", state.Groups[0].Windows[0].RemoteControl)
 	}
 	if len(state.Fds) != 4 { // socket, lock, pty and the socket for remote control

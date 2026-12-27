@@ -1224,6 +1224,13 @@ def clone_source_strategies(x: str) -> frozenset[str]:
     return frozenset({'venv', 'conda', 'path', 'env_var'} & set(x.lower().split(',')))
 
 
+def new_windows_inherit(x: str) -> frozenset[str]:
+    ans = frozenset(filter(None, (q.strip() for q in x.lower().split(',')))) - {'none'}
+    if unknown := ans - {'session', 'domain'}:
+        raise ValueError(f'Unknown values for new_windows_inherit: {", ".join(sorted(unknown))}')
+    return ans
+
+
 def clear_all_mouse_actions(val: str, dict_with_parse_results: dict[str, Any] | None = None) -> bool:
     ans = to_bool(val)
     if ans and dict_with_parse_results is not None:
@@ -1356,9 +1363,13 @@ def parse_container_domain_address(scheme: str, spec: str) -> str:
     user = p.decode(user)
     if has_user and not user:
         raise p.fail('the name of the user is empty')
-    if has_user and scheme == 'distrobox':
-        raise p.fail('distrobox does not allow specifying the user')
-    if not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_.-]*', container):
+    if has_user and scheme in ('distrobox', 'toolbox', 'k8s'):
+        raise p.fail(f'{scheme} does not allow specifying the user')
+    is_instance = scheme in ('incus', 'lxd')
+    if is_instance and user.startswith('-'):
+        raise p.fail('the name of the user is invalid')
+    server = r'([a-zA-Z0-9][a-zA-Z0-9_.-]*:)?' if is_instance else ''
+    if not re.fullmatch(server + r'[a-zA-Z0-9][a-zA-Z0-9_.-]*', container):
         raise p.fail('the name of the container is missing or invalid')
     ans = f'{scheme}://' + (quote(user, safe='') + '@' if user else '') + container
     if name:
@@ -1423,7 +1434,8 @@ def parse_domain_address(spec: str) -> str:
     scheme, sep, rest = spec.partition(':')
     if not sep:
         raise ValueError(
-            f'{spec} is neither the name of a domain nor an address for one, addresses start with local:, unix:, ssh:, podman:, docker:, distrobox: or exec:'
+            f'{spec} is neither the name of a domain nor an address for one,'
+            ' addresses start with local:, unix:, ssh:, podman:, docker:, distrobox:, toolbox:, k8s:, incus:, lxd: or exec:'
         )
     match scheme:
         case 'local':
@@ -1443,7 +1455,7 @@ def parse_domain_address(spec: str) -> str:
             return f'{scheme}:/' + os.path.normpath(path).lstrip('/')
         case 'ssh':
             return parse_ssh_domain_address(spec)
-        case 'podman' | 'docker' | 'distrobox':
+        case 'podman' | 'docker' | 'distrobox' | 'toolbox' | 'k8s' | 'incus' | 'lxd':
             return parse_container_domain_address(scheme, spec)
         case 'exec':
             return parse_exec_domain_address(spec)
@@ -1863,8 +1875,17 @@ def parse_options_for_map(val: str) -> tuple[KeyMapOptions, str]:
     expecting_arg = ''
     ans = KeyMapOptions()
     s = Shlex(val)
-    while (tok := s.next_word())[0] > -1:
-        x = tok[1]
+    while True:
+        try:
+            pos, x = s.next_word()
+        except ValueError:
+            # The key being mapped can be a quote or a backslash, which on its
+            # own is not a valid shell word
+            if expecting_arg or val.startswith('--', s.word_start):
+                raise
+            return ans, val[s.word_start :]
+        if pos < 0:
+            break
         if expecting_arg:
             object.__setattr__(ans, expecting_arg, key_map_option_converters[expecting_arg](x))
             expecting_arg = ''
@@ -1879,7 +1900,7 @@ def parse_options_for_map(val: str) -> tuple[KeyMapOptions, str]:
                 object.__setattr__(ans, k, key_map_option_converters[k](v))
                 expecting_arg = ''
         else:
-            return ans, val[tok[0] :]
+            return ans, val[pos:]
     return ans, ''
 
 

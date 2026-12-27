@@ -21,6 +21,7 @@ NULL_COLOR_VALUE: int
 # the window, such as from the ssh kitten
 COLOR_LAYER_OVERRIDE: int
 COLOR_LAYER_GLOBAL: int
+COLOR_LAYER_DOMAIN: int
 COLOR_LAYER_WINDOW: int
 COLOR_LAYER_SESSION: int
 DEVELOP_ROOT: str
@@ -1246,6 +1247,8 @@ class Screen:
     color_preference_notification: bool
     cursor_visible: bool
     scrolled_by: int
+    is_dirty: bool
+    sgr_blink_was_used: bool
     pixel_scroll_offset_y: int
     command_running: bool
     command_started_at: int
@@ -1604,6 +1607,9 @@ class ChildMonitor:
     def set_iutf8_winid(self, win_id: int, on: bool) -> bool:
         pass
 
+    def num_of_free_child_slots(self) -> int:
+        pass
+
     def add_child(self, id: int, pid: int, fd: int, screen: Screen) -> None:
         pass
 
@@ -1838,6 +1844,7 @@ class AES256GCMDecrypt:
     def add_data_to_be_decrypted(self, data: bytes, finished: bool = False) -> bytes: ...
 
 class Shlex:
+    word_start: int
     def __init__(self, src: str, allow_ansi_quoted_strings: bool = False): ...
     def next_word(self) -> Tuple[int, str]: ...
     def __next__(self) -> str: ...

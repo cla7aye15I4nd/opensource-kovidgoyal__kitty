@@ -1283,6 +1283,7 @@ def _launch(
             kw['dock'] = dock_spec_from_opts(opts)
         elif opts.type in float_launch_types:
             kw['floating'] = parse_float_spec(*opts.float_spec)
+        boss.ensure_room_for_child()
         if force_target_tab and target_tab is not None:
             tab = target_tab
         else:
@@ -1324,6 +1325,8 @@ def _launch(
                 if token_fd > -1:
                     os.close(token_fd)
             new_window.created_in_session_name = add_to_session
+            if opts.stdin_source != 'none' and source_window:
+                new_window.set_text_source(source_window)
             if child_death_callback is not None:
                 if process_exit_token:
                     watch_for_held_program_exit(new_window, process_exit_token, child_death_callback)
@@ -1339,6 +1342,8 @@ def _launch(
         if spacing:
             patch_window_edges(new_window, spacing)
             tab.relayout()
+        if opts.copy_colors and opts.type not in ('overlay', 'overlay-main'):
+            new_window.forget_inherited_domain_colors()
         if opts.color:
             apply_colors(new_window, opts.color)
         if opts.keep_focus:

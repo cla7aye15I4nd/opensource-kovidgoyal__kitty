@@ -3,9 +3,11 @@
 package domain
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -24,7 +26,7 @@ const domain_cwd_env_var = "KITTY_DOMAIN_CWD"
 // What is specific to the connection that started the daemon, or for its use only
 var not_inherited_from_daemon = append([]string{
 	"SSH_TTY", "SSH_CONNECTION", "SSH_CLIENT", "KITTY_PUBLIC_KEY", "KITTY_SHELL_INTEGRATION", "KITTY_DOMAIN", "KITTY_DOMAIN_WINDOW", "KITTY_DOMAIN_PID",
-	domain_cwd_env_var, ssh.DomainShellEnvVar, ssh.DomainShellIntegrationEnvVar, ssh.DomainClientVersionEnvVar,
+	domain_cwd_env_var, ssh.DomainClientVersionEnvVar,
 	ssh.DomainLoginShellEnvVar, "PWD", "OLDPWD", "SHLVL", "_",
 }, kitty_env_vars...)
 
@@ -37,17 +39,61 @@ func is_usable_shell(path string) bool {
 	return path != ""
 }
 
-func login_shell(env map[string]string) string {
-	if ans := os.Getenv(ssh.DomainShellEnvVar); ans != "" {
-		return ans
+// The first of the shells that can be used. In containers, for example, those of
+// Toolbx, the shell of the user can be one that is not installed in them, in
+// which case bash is preferred to sh, as toolbox enter does.
+func choose_shell(bash string, candidates ...string) string {
+	is_missing := false
+	for _, x := range candidates {
+		if !is_usable_shell(x) {
+			continue
+		}
+		if _, err := os.Stat(x); errors.Is(err, os.ErrNotExist) {
+			is_missing = true
+			continue
+		}
+		return x
 	}
-	if ans, err := utils.LoginShellForCurrentUser(); err == nil && is_usable_shell(ans) {
-		return ans
-	}
-	if ans := env["SHELL"]; is_usable_shell(ans) {
-		return ans
+	if is_missing {
+		if _, err := os.Stat(bash); err == nil {
+			return bash
+		}
 	}
 	return "/bin/sh"
+}
+
+func login_shell(env map[string]string) string {
+	ans, err := utils.LoginShellForCurrentUser()
+	if err != nil {
+		ans = ""
+	}
+	return choose_shell("/bin/bash", ans, env["SHELL"])
+}
+
+var env_var_reference = regexp.MustCompile(`\$(?:\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)`)
+
+// Only $NAME and ${NAME}, as with the env and cwd settings of the ssh kitten
+func expand_env_vars(value string, env map[string]string) string {
+	return env_var_reference.ReplaceAllStringFunc(value, func(x string) string {
+		return env[strings.Trim(x, "${}")]
+	})
+}
+
+// The directory for the default_cwd of a client, empty if it cannot be used
+func default_cwd(spec, home string, env map[string]string) string {
+	ans := expand_env_vars(spec, env)
+	switch {
+	case ans == "":
+		return ""
+	case ans == "~" || strings.HasPrefix(ans, "~/"):
+		ans = utils.Expanduser(ans)
+	case !filepath.IsAbs(ans):
+		ans = filepath.Join(home, ans)
+	}
+	if st, err := os.Stat(ans); err != nil || !st.IsDir() {
+		return ""
+	}
+	return ans
 }
 
 // Fill in what the client, being on another computer, does not know, see RemoteArgs
@@ -62,14 +108,36 @@ func (args *NewWindowArgs) use_environment_of_daemon() error {
 			env[k] = v
 		}
 	}
+	r := args.Remote
+	args.Remote = nil // so that it is not done again when the program is run again
+	set_for_domain := make(map[string]bool, len(r.DomainEnv))
+	for _, x := range r.DomainEnv {
+		set_for_domain[x.Name] = true
+		switch {
+		case x.Delete:
+			delete(env, x.Name)
+		case x.Literal:
+			env[x.Name] = x.Value
+		default:
+			env[x.Name] = expand_env_vars(x.Value, env)
+		}
+	}
 	for _, x := range args.Env {
-		if k, v, found := strings.Cut(x, "="); found {
+		k, v, found := strings.Cut(x, "=")
+		// the client always sends these, they are not from the user
+		if (k == "TERM" || k == "COLORTERM") && set_for_domain[k] {
+			continue
+		}
+		if found {
 			env[k] = v
 		} else {
 			delete(env, k)
 		}
 	}
 	home := utils.Expanduser("~")
+	if args.Cwd == "" {
+		args.Cwd = default_cwd(r.DefaultCwd, home, env)
+	}
 	switch {
 	case args.Cwd == "":
 		args.Cwd = os.Getenv(domain_cwd_env_var)
@@ -88,11 +156,9 @@ func (args *NewWindowArgs) use_environment_of_daemon() error {
 	}
 	slices.Sort(args.Env)
 
-	r := args.Remote
-	args.Remote = nil // so that it is not done again when the program is run again
-	shell, shell_integration := login_shell(env), r.ShellIntegration
-	if x := os.Getenv(ssh.DomainShellIntegrationEnvVar); x != "" {
-		shell_integration = x
+	shell := login_shell(env)
+	if x := expand_env_vars(r.LoginShell, env); x != "" {
+		shell = x
 	}
 	shell_cmd := shlex.Quote(shell)
 	// a login shell, as with ssh, since the environment of the daemon is not that of one. In containers
@@ -100,7 +166,7 @@ func (args *NewWindowArgs) use_environment_of_daemon() error {
 	if os.Getenv(ssh.DomainLoginShellEnvVar) != "no" {
 		shell_cmd += " -l"
 	}
-	run_shell := []string{exe, "run-shell", "--shell=" + shell_cmd, "--shell-integration=" + shell_integration}
+	run_shell := []string{exe, "run-shell", "--shell=" + shell_cmd, "--shell-integration=" + r.ShellIntegration}
 	switch {
 	// a client that attached to a shell knows only its path
 	case len(args.Argv) == 0 || slices.Equal(args.Argv, []string{shell}):

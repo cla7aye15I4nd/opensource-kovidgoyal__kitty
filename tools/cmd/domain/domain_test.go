@@ -370,6 +370,23 @@ func TestDomainAttach(t *testing.T) {
 	d.expect_exit()
 }
 
+func TestDomainPagerHistory(t *testing.T) {
+	d := run_daemon(t)
+	c := d.connect()
+	uid, conn := c.run(`i=0; while [ $i -lt 50 ]; do i=$((i+1)); echo "line $i."; done; read x`, func(a *NewWindowArgs) {
+		a.Scrollback, a.PagerHistorySize = 1, 4096
+	})
+	read_until(t, conn, "line 50.")
+	if err := c.Request("detach", WindowArgs{uid}, nil); err != nil {
+		t.Fatal(err)
+	}
+	// the first line is in neither the screen nor the scrollback
+	conn, _ = c.attach(uid)
+	if state := read_until(t, conn, "line 50."); !strings.Contains(state, "line 1.") {
+		t.Fatalf("The pager history was not restored: %#v", state)
+	}
+}
+
 //kitty:race
 func TestDomainExitWhileDetached(t *testing.T) {
 	d := run_daemon(t)
@@ -1048,7 +1065,7 @@ func TestDomainAddress(t *testing.T) {
 		"ssh://u:p@h": "ssh://u%3Ap@h", "ssh://u@d@h": "ssh://u%40d@h", "ssh://[::1]:22/x": "ssh://[::1]:22/x",
 		`ssh://h/~é   -J "a b"  `: `ssh://h/~%C3%A9 -J "a b"`,
 		"podman://c":              "podman://c", "docker://u%3ag@a.b-c_1/a%20b/  --context x ": "docker://u%3Ag@a.b-c_1/a%20b --context x",
-		"distrobox://c/x --root": "distrobox://c/x --root", `exec:a%20b  sudo x "a b" `: `exec:a%20b sudo x "a b"`, "exec: x": "exec: x",
+		"distrobox://c/x --root": "distrobox://c/x --root", "toolbox://c/x -v": "toolbox://c/x -v", "k8s://web-0/x -n y": "k8s://web-0/x -n y", "incus://u@s:c/x -q": "incus://u@s:c/x -q", "lxd://c": "lxd://c", `exec:a%20b  sudo x "a b" `: `exec:a%20b sudo x "a b"`, "exec: x": "exec: x",
 	} {
 		if a, err := ParseAddress(spec); err != nil || a.String() != want {
 			t.Errorf("%#v was parsed as %v with error: %v", spec, a, err)
@@ -1058,7 +1075,7 @@ func TestDomainAddress(t *testing.T) {
 		"local", "x:y", "unix:", "unix:rel", "local:a\nb", "local:\xff", "unix:/" + strings.Repeat("a", 200), "local:" + strings.Repeat("a", 200),
 		"tcp://h:1", "ssh:h", "ssh://", "ssh:///x", "ssh://@h", "ssh://u@", "ssh://-h", "ssh://h:", "ssh://h:0", "ssh://h:65536", "ssh://h:x", "ssh://::1",
 		"ssh://[::1", "ssh://[::1]x", "ssh://h/%zz", "ssh://h/%0a", "ssh://h/%ff", `ssh://h -J "a`,
-		"podman:c", "podman://", "podman://-c", "podman://c:1", "podman://@c", "podman://c d\x01", "docker://a@b@", "distrobox://u@c", `docker://c "a`,
+		"podman:c", "podman://", "podman://-c", "podman://c:1", "podman://@c", "podman://c d\x01", "docker://a@b@", "distrobox://u@c", "toolbox://u@c", "k8s://u@p", "incus://-u@c", "incus://a:b:c", "lxd://s:", "podman://s:c", `docker://c "a`,
 		"exec:", "exec:x", `exec:x ""`, `exec:x "a`, "exec:%zz x", "exec:%0a x",
 	} {
 		if a, err := ParseAddress(spec); err == nil {

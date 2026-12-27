@@ -73,7 +73,7 @@ from .layout.base import DragOverlayMode, Layout
 from .layout.interface import all_layouts, create_layout_object_for, evict_cached_layouts
 from .progress import ProgressState
 from .tab_bar import TabBar, TabBarData, WindowDropTarget, apply_title_template
-from .types import CloseEvent, DockSpec, FloatSpec, WindowResizeDragData, ac, float_offset
+from .types import CloseEvent, DockSpec, FloatSpec, TooManyChildren, WindowResizeDragData, ac, float_offset
 from .typing_compat import EdgeLiteral, SessionTab, SessionType, TypedDict
 from .utils import cmdline_for_hold, color_as_int, log_error, natsort_key, platform_window_id, resolved_shell, shlex_split, which
 from .window import CwdRequest, Watchers, Window, WindowCreationSpec, WindowDict, global_watchers
@@ -165,6 +165,15 @@ class TabDict(TypedDict):
     active_window_history: list[int]
 
 
+class Inheritance(NamedTuple):
+    "What a new window takes from the window it is opened from, see new_windows_inherit"
+
+    # None means the domain of the window the working directory is taken from, if any
+    domain: str | None = None
+    domain_window: DomainWindow = DomainWindow()
+    session_name: str = ''
+
+
 class SpecialWindowInstance(NamedTuple):
     cmd: list[str] | None
     stdin: 'bytes | StdinStream | None'
@@ -178,6 +187,11 @@ class SpecialWindowInstance(NamedTuple):
     hold: bool
     # Set for windows launched at the user's request, see launch_wrapper.py
     launch_request: LaunchRequest | None = None
+    # Run the shell when there is no cmd, instead of the command kitty was started with
+    use_shell: bool = False
+    inherit: Inheritance = Inheritance()
+    # The id of the window whose text is given to the program, see Window.set_text_source()
+    text_from: int = 0
 
 
 def SpecialWindow(
@@ -192,8 +206,27 @@ def SpecialWindow(
     overlay_behind: bool = False,
     hold: bool = False,
     launch_request: LaunchRequest | None = None,
+    use_shell: bool = False,
+    text_from: int = 0,
 ) -> SpecialWindowInstance:
-    return SpecialWindowInstance(cmd, stdin, override_title, cwd_from, cwd, overlay_for, env, watchers, overlay_behind, hold, launch_request)
+    return SpecialWindowInstance(
+        cmd, stdin, override_title, cwd_from, cwd, overlay_for, env, watchers, overlay_behind, hold, launch_request, use_shell, text_from=text_from
+    )
+
+
+def inheritance_from(source: Window | None, has_local_cwd: bool = False) -> Inheritance:
+    """
+    For windows the user asks for. has_local_cwd is True when the new window is for a
+    directory on this computer, so that it cannot be in a domain on another one.
+    """
+    if source is None:
+        return Inheritance()
+    what = get_options().new_windows_inherit
+    child = source.child
+    domain, domain_window = None, DomainWindow()
+    if 'domain' in what and child.domain_address and not (has_local_cwd and child.remote_domain):
+        domain, domain_window = child.domain_address, DomainWindow(child.domain_group)
+    return Inheritance(domain, domain_window, source.effective_session_name if 'session' in what else '')
 
 
 def os_window_geometry_as_session(g: 'OSWindowGeometry', include_position: bool = True) -> list[str]:
@@ -275,6 +308,8 @@ class Tab:  # {{{
     allow_relayouts: bool = True
     # The session of the last window to leave this tab, see current_session_name
     emptied_session_name: str = ''
+    # The windows of the session that were skipped as there are too many windows
+    num_of_windows_not_created: int = 0
 
     def __init__(
         self,
@@ -284,6 +319,7 @@ class Tab:  # {{{
         cwd_from: CwdRequest | None = None,
         no_initial_window: bool = False,
         session_name: str = '',
+        inherit: Inheritance = Inheritance(),
     ):
         self.created_in_session_name = session_name
         self.tab_manager_ref = weakref.ref(tab_manager)
@@ -313,7 +349,9 @@ class Tab:  # {{{
             sl = self.enabled_layouts[0]
             self._set_current_layout(sl)
             if special_window is None:
-                self.new_window(cwd_from=cwd_from, launch_request=user_launch_request('tab', cwd_from))
+                self.new_window(
+                    cwd_from=cwd_from, launch_request=user_launch_request('tab', cwd_from), domain=inherit.domain, domain_window=inherit.domain_window
+                )
             else:
                 self.new_special_window(special_window)
         else:
@@ -494,36 +532,41 @@ class Tab:  # {{{
             spec = window.launch_spec
             launched_window: Window | None = None
             is_saved_overlay = False
-            if isinstance(spec, SpecialWindowInstance):
-                launched_window = self.new_special_window(spec)
-                if launched_window is not None:
-                    launched_window.created_in_session_name = self.created_in_session_name
-            else:
-                from .launch import launch, overlay_launch_types, tab_containing
-
-                spec.opts.add_to_session = self.created_in_session_name
-                is_saved_overlay = bool(window.serialized_id) and spec.opts.type in overlay_launch_types and not spec.opts.next_to
-                if is_saved_overlay and (saved_group_failed or (saved_overlay_target is not None and tab_containing(saved_overlay_target) is None)):
-                    # Placing the overlay on whatever window is active would put it in the wrong group
-                    log_error(f'Not restoring saved overlay window {window.serialized_id} as the window it belongs to failed to launch or was closed')
-                    saved_group_failed = True
+            skipped = False
+            try:
+                if isinstance(spec, SpecialWindowInstance):
+                    launched_window = self.new_special_window(spec)
+                    if launched_window is not None:
+                        launched_window.created_in_session_name = self.created_in_session_name
                 else:
-                    launched_window = launch(
-                        boss,
-                        spec.opts,
-                        spec.args,
-                        target_tab=target_tab,
-                        force_target_tab=True,
-                        startup_command_via_shell_integration=window.run_command_at_shell_startup,
-                        restored_scrollback=window.restored_scrollback,
-                        domain_window=window.domain_window,
-                        # The session parser has already expanded and resolved --cwd
-                        expand_cwd=False,
-                        overlay_target=saved_overlay_target if is_saved_overlay else None,
-                    )
-                window.restored_scrollback = b''  # free the memory, it is no longer needed
-                if launched_window is not None:
-                    launched_window.serialized_id = window.serialized_id
+                    from .launch import launch, overlay_launch_types, tab_containing
+
+                    spec.opts.add_to_session = self.created_in_session_name
+                    is_saved_overlay = bool(window.serialized_id) and spec.opts.type in overlay_launch_types and not spec.opts.next_to
+                    if is_saved_overlay and (saved_group_failed or (saved_overlay_target is not None and tab_containing(saved_overlay_target) is None)):
+                        # Placing the overlay on whatever window is active would put it in the wrong group
+                        log_error(f'Not restoring saved overlay window {window.serialized_id} as the window it belongs to failed to launch or was closed')
+                        saved_group_failed = True
+                    else:
+                        launched_window = launch(
+                            boss,
+                            spec.opts,
+                            spec.args,
+                            target_tab=target_tab,
+                            force_target_tab=True,
+                            startup_command_via_shell_integration=window.run_command_at_shell_startup,
+                            restored_scrollback=window.restored_scrollback,
+                            domain_window=window.domain_window,
+                            # The session parser has already expanded and resolved --cwd
+                            expand_cwd=False,
+                            overlay_target=saved_overlay_target if is_saved_overlay else None,
+                        )
+            except TooManyChildren:
+                skipped = True
+                self.num_of_windows_not_created += 1
+            window.restored_scrollback = b''  # free the memory, it is no longer needed
+            if launched_window is not None:
+                launched_window.serialized_id = window.serialized_id
             if not window.serialized_id:
                 saved_overlay_target, saved_group_failed = None, False
             elif not is_saved_overlay:
@@ -535,7 +578,8 @@ class Tab:  # {{{
                 if session_tab.active_window_idx == i:
                     active_window_id = launched_window.id
                     did_focus_matching_spec = False
-            if window.resize_spec is not None:
+            # resizing would change the size of some other window
+            if window.resize_spec is not None and not skipped:
                 self.resize_window(*window.resize_spec)
             if window.focus_matching_window_spec:
                 # include windows from this tab when matching windows
@@ -1464,6 +1508,7 @@ class Tab:  # {{{
             hold_after_ssh=hold_after_ssh,
             domain=domain or '',
         )
+        get_boss().ensure_room_for_child()
         child = self.launch_child(
             use_shell=use_shell,
             cmd=cmd,
@@ -1496,6 +1541,9 @@ class Tab:  # {{{
         )
         window.creation_spec = cs
         window.restored_scrollback = restored_scrollback
+        if copy_colors_from is not None and overlay_for is not None and (under := self.windows.id_map.get(overlay_for)) is not None:
+            if under is not copy_colors_from:
+                window.show_domain_colors_of(under)
         # Before adding the window, so that it can take the focus from another modal popup
         self.init_modal_state(window, floating, overlay_for)
         # Must add child before laying out so that resize_pty succeeds
@@ -1532,6 +1580,7 @@ class Tab:  # {{{
         floating: FloatSpec | None = None,
     ) -> Window:
         "Create a window for a program that is already running in a domain, see new_window() for the arguments"
+        get_boss().ensure_room_for_child()
         window = Window(self, child, self.args, override_title=override_title)
         window.creation_spec = WindowCreationSpec(use_shell=False, cmd=list(child.unmodified_argv), override_title=override_title, domain=child.domain_address)
         self.init_modal_state(window, floating, overlay_for)
@@ -1567,8 +1616,10 @@ class Tab:  # {{{
         dock_owner: WindowGroup | None = None,
         os_window_dock: bool = False,
     ) -> Window:
-        return self.new_window(
-            use_shell=False,
+        ans = self.new_window(
+            use_shell=special_window.use_shell,
+            domain=special_window.inherit.domain,
+            domain_window=special_window.inherit.domain_window,
             cmd=special_window.cmd,
             stdin=special_window.stdin,
             override_title=special_window.override_title,
@@ -1590,6 +1641,9 @@ class Tab:  # {{{
             dock_owner=dock_owner,
             os_window_dock=os_window_dock,
         )
+        if special_window.text_from and (source := get_boss().window_id_map.get(special_window.text_from)) is not None:
+            ans.set_text_source(source)
+        return ans
 
     @ac('win', 'Close all windows in the tab other than the currently active window')
     def close_other_windows_in_tab(self) -> None:
@@ -2284,8 +2338,6 @@ class TabManager:  # {{{
                 active_tab = added_tabs[idx]
             except ValueError:
                 # Not a plain number, treat as match expression
-                from .fast_data_types import get_boss
-
                 boss = get_boss()
                 matched_tabs = list(boss.match_tabs(spec, self.tabs))
                 if matched_tabs:
@@ -2307,6 +2359,12 @@ class TabManager:  # {{{
             w = tab.active_window
             for q in tab:
                 q.focus_changed(w is q and tab is active_tab)
+        if num := sum(tab.num_of_windows_not_created for tab in added_tabs):
+            log_error(f'Not creating {num} windows of the session as there are too many windows')
+            for tab in added_tabs:
+                if tab.num_of_windows_not_created:
+                    # removes the tab, and the OS window, if they are empty
+                    get_boss()._cleanup_tab_after_window_removal(tab)
 
     def apply_session_os_window_focus(self, added_tabs: Sequence[Tab]) -> None:
         """
@@ -2704,6 +2762,10 @@ class TabManager:  # {{{
     def active_window(self) -> Window | None:
         return t.active_window if (t := self.active_tab) else None
 
+    def new_tab_from_tab_bar(self) -> None:
+        source = t.active_window_for_cwd if (t := self.active_tab) else None
+        self.new_tab(inherit=inheritance_from(source))
+
     def tab_for_id(self, tab_id: int) -> Tab | None:
         for t in self.tabs:
             if t.id == tab_id:
@@ -2737,7 +2799,10 @@ class TabManager:  # {{{
         empty_tab: bool = False,
         location: str = 'last',
         title: str = '',
+        inherit: Inheritance = Inheritance(),
     ) -> Tab:
+        if not empty_tab:
+            get_boss().ensure_room_for_child()
         idx = len(self.tabs)
         tabs = tuple(self.tabs_to_be_shown_in_tab_bar)
         orig_active_tab_idx = 0
@@ -2746,11 +2811,13 @@ class TabManager:  # {{{
         if as_neighbor:
             location = 'after'
         insert_at = index_for_new_tab(tuple(x.effective_title for x in tabs), orig_active_tab_idx, location, title)
-        session_name = sw.effective_session_name if cwd_from is not None and (sw := cwd_from.window) else ''
+        session_name = inherit.session_name
+        if not session_name and cwd_from is not None and (sw := cwd_from.window):
+            session_name = sw.effective_session_name
         t = (
             Tab(self, no_initial_window=True, session_name=session_name)
             if empty_tab
-            else Tab(self, special_window=special_window, cwd_from=cwd_from, session_name=session_name)
+            else Tab(self, special_window=special_window, cwd_from=cwd_from, session_name=session_name, inherit=inherit)
         )
         if not empty_tab and session_name:
             for w in t:
@@ -2990,7 +3057,7 @@ class TabManager:  # {{{
             if is_left_release and not drag_started:
                 set_tab_being_dragged()  # clear potential drag from a press on a tab
             if self.recent_tab_bar_mouse_events.click_count(GLFW_MOUSE_BUTTON_LEFT) == 1:
-                self.new_tab()
+                self.new_tab_from_tab_bar()
                 self.recent_tab_bar_mouse_events.clear()
             return
         if drag_started:
@@ -3002,7 +3069,7 @@ class TabManager:  # {{{
             elif button == GLFW_MOUSE_BUTTON_LEFT and action == GLFW_PRESS and tab_bar.contains(x, y):
                 tab_bar.start_selection(x, y)  # of text outside the tabs
             if self.recent_tab_bar_mouse_events.click_count(GLFW_MOUSE_BUTTON_LEFT) == 2:
-                self.new_tab()
+                self.new_tab_from_tab_bar()
                 self.recent_tab_bar_mouse_events.clear()
             return
         if button == GLFW_MOUSE_BUTTON_LEFT:

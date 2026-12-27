@@ -3,6 +3,7 @@
 
 import json
 import os
+import posixpath
 import re
 import sys
 import weakref
@@ -41,8 +42,8 @@ from .constants import (
     unserialize_launch_flag,
     wakeup_io_loop,
 )
-from .domains import ssh_cmdline_for_domain
 from .fast_data_types import (
+    COLOR_LAYER_DOMAIN,
     CURSOR_BEAM,
     CURSOR_BLOCK,
     CURSOR_UNDERLINE,
@@ -90,6 +91,7 @@ from .fast_data_types import (
     monotonic,
     mouse_selection,
     move_cursor_to_mouse_if_in_prompt,
+    patch_color_profiles,
     pointer_name_to_css_name,
     pt_to_px,
     remove_timer,
@@ -1133,6 +1135,10 @@ class Window:
         self.last_cmd_output_start_time = 0.0
         self.last_cmd_end_notification: tuple[int, 'OnlyWhen'] | None = None
         self.open_url_handler: 'OpenUrlHandler' = None
+        # The window whose text this one shows, such as a history pager, and the
+        # domain on another computer that window is in, see window_for_files()
+        self.text_source_window_id = 0
+        self.text_source_domain = ''
         self.last_cmd_cmdline = ''
         self.last_cmd_exit_status = 0
         self.actions_on_close: list[Callable[['Window'], None]] = []
@@ -1198,6 +1204,11 @@ class Window:
         if copy_colors_from is not None:
             self.screen.copy_colors_from(copy_colors_from.screen)
             self.session_color_schemes.copy_from(copy_colors_from.session_color_schemes)
+        # The domain whose colors are shown, that of the window colors are copied from, for example,
+        # for overlays, unless this window is in a domain
+        self.color_domain = child.domain_address or (copy_colors_from.color_domain if copy_colors_from is not None else '')
+        if self.color_domain:
+            self.apply_domain_colors(notify_on_bg_change=False)
         self.remote_control_passwords = remote_control_passwords
         self.allow_remote_control = allow_remote_control
         self.scroll_animation = ScrollAnimation()
@@ -1967,29 +1978,13 @@ class Window:
         if hyperlink_id:
             if not opts.allow_hyperlinks:
                 return
-            from urllib.parse import unquote, urlparse, urlunparse
-
-            try:
-                purl = urlparse(url)
-            except Exception:
+            if self.handle_remote_file_url(url, is_remote):
                 return
-            if not purl.scheme or purl.scheme == 'file':
-                if self.child.remote_domain:
-                    # containers can have the same hostname as this computer
-                    is_remote = True
-                elif is_remote is None and purl.netloc:
-                    from .utils import get_hostname
+            from urllib.parse import urlparse, urlunparse
 
-                    remote_hostname = purl.netloc.partition(':')[0]
-                    is_remote = bool(remote_hostname) and remote_hostname not in (get_hostname(), 'localhost')
-                if is_remote:
-                    # No hostname or localhost means the machine the program
-                    # runs on, which is not known
-                    netloc = '' if purl.netloc.partition(':')[0] in ('', 'localhost') else purl.netloc
-                    self.handle_remote_file(netloc, unquote(purl.path))
-                    return
-                if purl.netloc:
-                    url = urlunparse(purl._replace(netloc=''))
+            purl = urlparse(url)
+            if purl.netloc and purl.scheme in ('', 'file'):
+                url = urlunparse(purl._replace(netloc=''))
             if opts.allow_hyperlinks & 0b10:
                 from kittens.tui.operations import styled
 
@@ -2010,7 +2005,85 @@ class Window:
                     title=_('Hyperlink activated'),
                 )
                 return
+        elif url[:5].lower() == 'file:' and self.handle_remote_file_url(url, is_remote):
+            # A URL in the text, unlike a hyperlink, is only a file if it says so
+            return
         boss.open_url(url, cwd=cwd)
+
+    def set_text_source(self, window: 'Window') -> None:
+        """This window shows text from window, links in it refer to files where window is"""
+        if window.text_source_window_id:
+            self.text_source_window_id, self.text_source_domain = window.text_source_window_id, window.text_source_domain
+        else:
+            self.text_source_window_id, self.text_source_domain = window.id, window.child.remote_domain
+
+    def window_for_files(self) -> 'Window | None':
+        """
+        The window that files named in the text of this window belong to. None if
+        they are on another computer and the window connected to it is closed.
+        """
+        # A program run in a domain, showing text of a window on this computer
+        if not self.text_source_window_id or (self.child.remote_domain and not self.text_source_domain):
+            return self
+        source = get_boss().window_id_map.get(self.text_source_window_id)
+        if source is not None:
+            return source
+        return None if self.text_source_domain else self
+
+    def handle_remote_file_url(self, url: str, is_remote: bool | None = None) -> bool:
+        """
+        If url refers to a file on another computer, ask the user what to do with
+        it. Returns True if the URL must not be opened on this computer.
+        """
+        from urllib.parse import unquote, urlsplit
+
+        try:
+            purl = urlsplit(url)
+        except ValueError as e:
+            log_error(f'Not opening the invalid URL: {url!r} with error: {e}')
+            return True
+        if purl.scheme not in ('', 'file'):
+            return False
+        window = self.window_for_files()
+        if window is None:
+            get_boss().show_error('Could not handle remote file', 'The window the file was named in has been closed')
+            return True
+        if window is not self:
+            # is_remote is about the program in this window, not the one that output the text
+            return window.handle_remote_file_url(url)
+        if self.child.remote_domain:
+            # containers can have the same hostname as this computer
+            is_remote = True
+        elif is_remote is None and purl.netloc:
+            from .utils import get_hostname
+
+            remote_hostname = purl.netloc.partition(':')[0]
+            is_remote = bool(remote_hostname) and remote_hostname not in (get_hostname(), 'localhost')
+        if not is_remote:
+            return False
+        # No hostname or localhost means the machine the program runs on, which is not known
+        netloc = '' if purl.netloc.partition(':')[0] in ('', 'localhost') else purl.netloc
+        self.handle_remote_file(netloc, unquote(purl.path))
+        return True
+
+    def handle_remote_path(self, path: str) -> bool:
+        """
+        If path, found in the text of this window, is of a file in a domain on
+        another computer, ask the user what to do with it. Returns True if it
+        must not be opened on this computer.
+        """
+        window = self.window_for_files()
+        if window is not None and not window.child.remote_domain:
+            return False
+        error = 'The window the file was named in has been closed'
+        if window is not None:
+            cwd = path_from_osc7_url(window.screen.last_reported_cwd) if window.screen.last_reported_cwd else ''
+            if not path.startswith('~') and (cwd or posixpath.isabs(path)):
+                window.handle_remote_file('', posixpath.join(cwd, path))
+                return True
+            error = f'The full path of {path} on the other computer is not known'
+        get_boss().show_error('Could not handle remote file', error)
+        return True
 
     def hyperlink_open_confirmed(self, url: str, cwd: str | None, q: str) -> None:
         if q == 'o':
@@ -2030,10 +2103,7 @@ class Window:
             if any(os.path.basename((p['cmdline'] or [''])[0]) == 'ssh' for p in self.child.foreground_processes):
                 get_boss().show_error('Could not handle remote file', 'Files on a computer connected to from inside a domain cannot be opened')
                 return
-            if self.child.remote_domain.startswith('ssh:'):
-                conn_data = get_connection_data(ssh_cmdline_for_domain(self.child.remote_domain), extra_args=('kitten',))
-            else:
-                conn_data = [is_domain_sentinel, self.child.remote_domain]
+            conn_data = [is_domain_sentinel, self.child.remote_domain]
         elif self.ssh_kitten_cmdline():
             ssh_cmdline = sorted(self.child.foreground_processes, key=lambda p: p['pid'])[-1]['cmdline'] or ['']
             if 'ControlPath=' in ' '.join(ssh_cmdline):
@@ -2370,6 +2440,32 @@ class Window:
         if bg_before is not None:
             self.on_background_maybe_changed(bg_before)
         self.refresh()
+
+    def forget_inherited_domain_colors(self) -> None:
+        """For windows that are not part of the window their colors were copied from"""
+        if self.color_domain != self.child.domain_address:
+            self.color_domain = self.child.domain_address
+            self.apply_domain_colors()
+
+    def show_domain_colors_of(self, under: 'Window') -> None:
+        """For overlays that copied their colors from a window other than the one they are over"""
+        address = self.child.domain_address or under.color_domain
+        if self.color_domain != address:
+            self.color_domain = address
+            self.apply_domain_colors()
+
+    def apply_domain_colors(self, scheme: ColorSchemes | None = None, *, notify_on_bg_change: bool = True) -> None:
+        """Set the colors of color_domain, from domains.conf"""
+        bg_before = self.background_state() if notify_on_bg_change else None
+        cp = self.screen.color_profile
+        cp.reset_layer(COLOR_LAYER_DOMAIN)
+        if self.color_domain:
+            variants = get_boss().domains.colors_for(self.color_domain)
+            if variants and (spec := variants.get(glfw_get_system_color_theme() if scheme is None else scheme)):
+                patch_color_profiles(spec, None, (cp,), COLOR_LAYER_DOMAIN)
+        if bg_before is not None:
+            self.on_background_maybe_changed(bg_before)
+            self.refresh()
 
     def background_state(self) -> tuple[Color, bool]:
         # The current background color and whether the configured background is
@@ -3572,7 +3668,7 @@ class Window:
         if text:
             if args:
                 open_cmd(args, text, cwd=cwd)
-            else:
+            elif text[:5].lower() != 'file:' or not self.handle_remote_file_url(text):
                 open_url(text, cwd=cwd)
 
     @ac('cp', 'Clear the current selection')

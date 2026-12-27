@@ -130,9 +130,12 @@ Detailed list of changes
   :ac:`connect_domain` or :ref:`kitty +connect <domain_connect_cli>` to get their
   windows back, arranged as they were. Domains can be on :ref:`other computers
   <domain_ssh>`, using ssh, or in :ref:`containers <domain_containers>`, using
-  podman, docker, distrobox or any other command. They can be used in session files with the new ``domain``
+  podman, docker, distrobox, toolbox, kubectl, incus, LXD or any other command. They can be used in session files with the new ``domain``
   keyword and can be :ref:`viewed read-only <domain_read_only>` by other kitty
-  instances. Use :code:`kitten domain` to list them (:iss:`11109`)
+  instances. Use :code:`kitten domain` to list them. The shell, shell
+  integration, environment variables, working directory, colors and files to
+  copy can be specified per domain in :ref:`domains.conf <domain_config>`
+  (:iss:`11109`)
 
 - New rendering engine: kitty now renders with **Metal** on macOS and
   **Vulkan** on Linux and BSD, falling back to OpenGL and, on systems with no
@@ -291,6 +294,14 @@ Detailed list of changes
   settings queries (:pull:`11040`, :pull:`11154`, :pull:`11190`,
   :pull:`11191`)
 
+- Fix changes to text attributes made with DECCARA not being displayed until
+  more text is written, and text made blinking with it not blinking
+
+- Fix resetting mode 1048 saving the cursor instead of restoring it, restoring
+  the cursor when it was not saved not turning off text attributes and cursor
+  position reports being on the next row after writing in the last column when
+  auto wrap is turned off
+
 - Fix various keyboard, mouse, touch and drag and drop problems on Wayland, X11,
   XWayland and macOS, including with input methods and text expanders
   (:iss:`10938`, :iss:`10944`, :pull:`10993`, :iss:`11113`, :iss:`11180`)
@@ -358,6 +369,25 @@ Detailed list of changes
 - Fix closing a tab switching to a tab from another session instead of one from
   the same session when using :opt:`tab_bar_filter` with ``session:.``
   (:pull:`11241`)
+
+- Fix ``map`` with options such as ``--mode`` or ``--when-focus-on`` being
+  ignored when the key is a quote, or a backslash with no action (:iss:`7962`)
+
+- Fix a process, open files and possibly an empty tab or OS window being left
+  behind every time a new window could not be created because there are already
+  too many windows. Sessions that only partly fit now create as many of their
+  windows as possible (:iss:`11244`)
+
+- Clicking a ``file://`` URL that is in the text, rather than a hyperlink, no
+  longer opens the file on this computer when it is on another one, instead the
+  :doc:`remote file kitten </kittens/remote_file>` is used, as for hyperlinks.
+  This is also true when the text is shown in another window, such as the
+  history pager
+
+- Fix the :doc:`remote file kitten </kittens/remote_file>` misreading the ssh
+  command line, using the wrong identity file or user, or finding no connection
+  data, for options that are grouped or have their values attached
+
 
 0.51.1 [2026-11-23]
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
