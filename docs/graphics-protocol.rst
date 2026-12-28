@@ -385,6 +385,50 @@ The terminal emulator will decompress it before rendering. You can specify
 compression for any format. The terminal emulator will decompress before
 interpreting the pixel data.
 
+When sending compressed data directly in the escape codes, it must not be more
+than 1024 bytes larger than the pixels. Send the pixels uncompressed when
+compressing them does not make them smaller.
+
+.. rubric:: Zstandard compression
+
+.. versionadded:: 1.0.0
+
+Two other types of compression use :rfc:`Zstandard <8878>`, which is much
+faster than deflate and compresses better:
+
+``o=s``
+    The payload is Zstandard compressed pixels, for the ``f=8``, ``f=16``,
+    ``f=24`` and ``f=32`` formats.
+
+``o=p``
+    The payload is Zstandard compressed pixels to which the planar filter,
+    described below, was applied, for the ``f=24`` and ``f=32`` formats. It
+    typically makes photographs about half the size that ``o=s`` does. For some
+    flat images ``o=s`` is smaller.
+
+The decompressed data must be exactly the size of the pixels of the rectangle
+being transmitted, given by the ``s`` and ``v`` keys. Neither can be used with PNG
+data (``f=100``). Invalid data is reported with an ``EINVAL`` error, except for
+data read from files and shared memory, for which the usual generic error is
+used. The window size of the Zstandard frames should not exceed 8 MB.
+
+To find out whether a terminal supports these, send a
+:ref:`query <querying>` with a small image compressed in this way.
+
+The planar filter is applied to ``w * h`` pixels of ``n`` channels (three or
+four) as follows:
+
+#. The green channel is subtracted from the red and blue channels of every pixel,
+   modulo 256.
+#. The pixels are split into ``n`` planes of ``w * h`` bytes each, in the order
+   red minus green, green, blue minus green and, if present, alpha.
+#. In every plane, from every byte, the byte ``w`` positions before it, that is,
+   the one of the pixel above, is subtracted, modulo 256. The first row is not
+   changed.
+
+The result has the same size as the pixels. The terminal reverses these steps
+after decompressing.
+
 
 The transmission medium
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -440,9 +484,25 @@ allow such a program to use the responses to these commands to learn anything
 about files it cannot read itself. In particular, all failures to read an
 image file, be it because the file does not exist, is not readable, is not a
 regular file, lies in a sensitive location or is smaller than the client
-claimed, must be reported with a single, identical, error response. kitty
-answers with ``EBADF:Failed to read image file`` for all of these and writes
-the actual reason to its log, which only the local user can see.
+claimed, must be reported with a single, identical, error response. The same
+applies to errors that depend on the contents of the file, such as failing to
+decompress or decode it, or an animation frame in a PNG file being larger than
+its image. kitty answers with ``EBADF:Failed to read image file`` for all of
+these and writes the actual reason to its log, which only the local user can
+see.
+
+.. _graphics_data_from_file:
+
+A program that itself reads a file and sends its contents to the terminal, for
+example a multiplexer forwarding the images of programs running in it to a
+terminal on another computer, must prevent the same leak. It does so with the
+``F=1`` key, which tells the terminal that the data was read from a file. The
+terminal then reports all errors that depend on the data as
+``EBADF:Failed to read image file``, including receiving too little or too much
+of it, so that a file which could not be read can be sent as no data at all.
+The key is needed only in the first chunk. To find out whether a terminal
+supports it, send a :ref:`feature query <graphics_query_features>` with
+``e=t,F=1``.
 
 Local client
 ^^^^^^^^^^^^^^
@@ -1332,8 +1392,10 @@ Key      Value                 Default    Description
 ``p``    Positive integer.
          ``(0 - 4294967295)``  ``0``      The placement id
 ``o``    Single character.     ``null``   The type of data compression.
-         ``only z``
+         ``only z, s, p``
 ``m``    zero or one           ``0``      Whether there is more chunked data available.
+``F``    zero or one           ``0``      :ref:`The data was read from a file <graphics_data_from_file>`, so
+                                          do not report why it could not be loaded.
 ``N``    bitmask               ``0``      Usage hints from the client to the terminal about the intended use of
                                           the image.
 **Keys for image display**

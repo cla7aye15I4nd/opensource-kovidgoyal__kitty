@@ -29,7 +29,7 @@ var step_keys = []string{
 	"comment", "screen", "line", "historybuf", "ops", "raises", "result", "input", "events", "lines", "chars",
 	"url_start_at", "ansi", "visual_lines", "cmd_output", "cmd_output_ansi", "cmd_output_ansi_placements", "cmd_output_range", "as_text", "continued", "hyperlink_ids",
 	"selections", "widths", "state", "linebuf", "history", "cursor", "cells", "style_table", "cpu_cells", "wcswidth", "written",
-	"written_params", "current_colors", "callbacks", "clear_callbacks", "multiline_chars", "graphics", "payload", "response_code",
+	"written_params", "current_colors", "callbacks", "clear_callbacks", "multiline_chars", "graphics", "payload", "file", "response_code",
 	"images", "numbered_images", "layer_count", "layers", "layers_scrolled_by", "drawn_layers", "smooth_scroll_regions",
 	"smooth_scroll_region_count", "smooth_scroll_overflow", "bidi_records", "bound_glyphs", "glyph_usage",
 	"written_template",
@@ -320,6 +320,7 @@ func (r *recorder) SetKeyEncodingFlags(flags uint, how uint) {
 func (r *recorder) PushKeyEncodingFlags(flags uint)  { r.add("screen_push_key_encoding_flags", flags) }
 func (r *recorder) PopKeyEncodingFlags(count uint)   { r.add("screen_pop_key_encoding_flags", count) }
 func (r *recorder) SetMargins(top uint, bottom uint) { r.add("screen_set_margins", top, bottom) }
+func (r *recorder) MarkTabCells(count, tab uint)     { r.add("screen_mark_tab_cells", count, tab) }
 func (r *recorder) DECSACE(n uint)                   { r.add("screen_decsace", n) }
 func (r *recorder) SetBidiDirection(direction uint, flags uint) {
 	r.add("screen_set_bidi_direction", direction, flags)

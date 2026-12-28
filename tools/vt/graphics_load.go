@@ -8,6 +8,8 @@ import (
 	"io"
 	"sync"
 	"unsafe"
+
+	"github.com/kovidgoyal/kitty/tools/pixelzstd"
 )
 
 // Loading the data of images and frames, matches the code of graphics.c in the sections
@@ -25,6 +27,7 @@ func (self *graphics_manager) free_load_data() {
 	ld.buf, ld.own_buf = nil, nil
 	ld.buf_capacity = 0
 	ld.data = nil
+	ld.original, ld.encoding = nil, image_raw
 	ld.loading_for = image_and_frame{}
 }
 
@@ -39,6 +42,12 @@ func (self *graphics_manager) abort_load(code, format string, args ...any) *grap
 // Whether the transmission type reads the data from a file or shared memory, matches is_file_transmission()
 func is_file_transmission(transmission_type byte) bool {
 	return transmission_type == 'f' || transmission_type == 't' || transmission_type == 's'
+}
+
+// Whether errors that depend on the data must be reported with the generic image file error: it was read from a file,
+// by the terminal or, with F=1, by the program. Matches hides_data_errors()
+func hides_data_errors(g *GraphicsCommand) bool {
+	return is_file_transmission(g.Transmission_type) || g.From_file != 0
 }
 
 // The name of the error that zlib reports, matches zlib_strerror()
@@ -56,29 +65,8 @@ func zlib_strerror(err error) string {
 // Decompress the data that was loaded, which must be exactly data_sz bytes long. Matches inflate_zlib()
 func (self *graphics_manager) inflate_zlib() bool {
 	ld := &self.currently_loading
-	r, err := zlib.NewReader(bytes.NewReader(ld.buf))
+	out, n, err := inflate_data(ld.buf, ld.data_sz)
 	if err != nil {
-		self.fail("EINVAL", "Failed to inflate image data with error: %s", zlib_strerror(err))
-		return false
-	}
-	defer func() { _ = r.Close() }() // only reading from memory, there is nothing to report
-	out := make([]byte, ld.data_sz)
-	n := 0
-	for n < len(out) && err == nil {
-		var m int
-		m, err = r.Read(out[n:])
-		n += m
-	}
-	if err == nil {
-		// The output is full, the stream must end here
-		var extra [1]byte
-		if m, e := r.Read(extra[:]); m > 0 {
-			err = io.ErrUnexpectedEOF // zlib reports that there is more data than space as Z_BUF_ERROR
-		} else {
-			err = e
-		}
-	}
-	if err != nil && err != io.EOF {
 		self.fail("EINVAL", "Failed to inflate image data with error: %s", zlib_strerror(err))
 		return false
 	}
@@ -90,6 +78,33 @@ func (self *graphics_manager) inflate_zlib() bool {
 	ld.buf = out
 	ld.buf_capacity = ld.data_sz
 	return true
+}
+
+// Decompress the data of o=s and o=p, which must be exactly data_sz bytes long. Matches inflate_zstd()
+func (self *graphics_manager) inflate_zstd(encoding byte) bool {
+	ld := &self.currently_loading
+	out, err := pixelzstd.Decompress(ld.buf, ld.data_sz, encoding, int(ld.width), int(px_size(ld.is_opaque)))
+	if err != nil {
+		self.fail("EINVAL", "Failed to decompress image data with error: %s", err)
+		return false
+	}
+	if uint64(len(out)) != ld.data_sz {
+		self.fail("EINVAL", "Image data size post decompression does not match expected size")
+		return false
+	}
+	self.free_load_data()
+	ld.buf = out
+	ld.buf_capacity = ld.data_sz
+	return true
+}
+
+// Replace the response about data that could not be decoded, as it tells the program things about the contents of a
+// file that it may not be able to read itself. Matches mask_decode_error_for_file_transmission()
+func (self *graphics_manager) mask_decode_error_for_file_transmission(g *GraphicsCommand) {
+	if hides_data_errors(g) {
+		self.policy.log_error("Failed to decode image file data with error: %s", self.command_response)
+		self.fail(image_file_error_code, "%s", image_file_error_msg)
+	}
 }
 
 // Prepare to load the data for the frame of the image img of the command g. Matches initialize_load_data()
@@ -176,6 +191,10 @@ func (self *graphics_manager) load_image_data(img *graphics_image, g *GraphicsCo
 		if ld.buf_capacity-uint64(len(ld.buf)) < uint64(len(payload)) {
 			// PNG data can be of any size up to the limit, but the other formats have a known size
 			if uint64(len(ld.buf))+uint64(len(payload)) > max_graphics_data_size || data_fmt != graphics_format_png {
+				if hides_data_errors(g) {
+					self.policy.log_error("Too much image data")
+					return self.abort_load(image_file_error_code, "%s", image_file_error_msg)
+				}
 				return self.abort_load("EFBIG", "Too much data")
 			}
 			ld.buf_capacity = max(min(2*ld.buf_capacity, max_graphics_data_size), uint64(len(ld.buf))+uint64(len(payload)))
@@ -208,7 +227,7 @@ func (self *graphics_manager) load_image_data(img *graphics_image, g *GraphicsCo
 
 // Report that not enough data was received. Matches ABRT_INSUFFICIENT_DATA
 func (self *graphics_manager) abort_insufficient_data(g *GraphicsCommand, buf_used, data_sz uint64) *graphics_image {
-	if is_file_transmission(g.Transmission_type) {
+	if hides_data_errors(g) {
 		// The size of a file must not be told to the client
 		return self.abort_load(image_file_error_code, "%s", image_file_error_msg)
 	}
@@ -219,9 +238,30 @@ func (self *graphics_manager) abort_insufficient_data(g *GraphicsCommand, buf_us
 func (self *graphics_manager) process_image_data(img *graphics_image, g *GraphicsCommand, data_fmt uint32) *graphics_image {
 	ld := &self.currently_loading
 	if g.Compressed != 0 || data_fmt == graphics_format_png {
+		var original []byte
+		encoding := image_raw
 		switch g.Compressed {
 		case 'z':
+			original, encoding = ld.buf, image_zlib
 			if !self.inflate_zlib() {
+				self.mask_decode_error_for_file_transmission(g)
+				ld.loading_completed_successfully = false
+				return nil
+			}
+		case pixelzstd.Plain, pixelzstd.Planar:
+			// the pixels of PNG images are not known until they are decoded
+			if data_fmt == graphics_format_png {
+				return self.abort_load("EINVAL", "zstd compression cannot be used with PNG images")
+			}
+			original, encoding = ld.buf, image_zstd
+			if g.Compressed == pixelzstd.Planar {
+				if ld.indexed_px_sz != 0 {
+					return self.abort_load("EINVAL", "The planar filter cannot be used with indexed color images")
+				}
+				encoding = image_zstd_planar
+			}
+			if !self.inflate_zstd(g.Compressed) {
+				self.mask_decode_error_for_file_transmission(g)
 				ld.loading_completed_successfully = false
 				return nil
 			}
@@ -229,14 +269,20 @@ func (self *graphics_manager) process_image_data(img *graphics_image, g *Graphic
 		default:
 			return self.abort_load("EINVAL", "Unknown image compression: %c", g.Compressed)
 		}
-		if data_fmt == graphics_format_png && !self.inflate_png() {
-			ld.loading_completed_successfully = false
-			return nil
+		if data_fmt == graphics_format_png {
+			// of a compressed PNG image, the PNG image is kept, which compresses better than zlib can
+			original, encoding = ld.buf, image_png
+			if !self.inflate_png() {
+				self.mask_decode_error_for_file_transmission(g)
+				ld.loading_completed_successfully = false
+				return nil
+			}
 		}
 		ld.data = ld.buf
 		if uint64(len(ld.buf)) < ld.data_sz {
 			return self.abort_insufficient_data(g, uint64(len(ld.buf)), ld.data_sz)
 		}
+		ld.original, ld.encoding = original, encoding
 	} else {
 		if uint64(len(ld.buf)) < ld.data_sz {
 			return self.abort_insufficient_data(g, uint64(len(ld.buf)), ld.data_sz)
@@ -363,11 +409,21 @@ func (self *graphics_manager) handle_add_command(g *GraphicsCommand, payload []b
 // Move the loaded data into the cache, matches add_load_data_to_cache()
 func (self *graphics_manager) add_load_data_to_cache(x image_and_frame) {
 	ld := &self.currently_loading
-	// processing the data, for example, decompressing it, can have replaced the buffer
-	is_own := unsafe.SliceData(ld.data) == unsafe.SliceData(ld.own_buf)
-	self.add_to_cache(x, cached_image_data{ld.data[:ld.data_sz], is_own})
+	if ld.encoding != image_raw && uint64(len(ld.original)) < ld.data_sz {
+		// a copy, as the buffer the data was received in can be much larger than it
+		d := cached_image_data{data: bytes.Clone(ld.original), encoding: ld.encoding, size: ld.data_sz}
+		if ld.encoding == image_zstd_planar {
+			d.width, d.channels = ld.width, uint8(px_size(ld.is_opaque))
+		}
+		self.add_to_cache(x, d)
+	} else {
+		// processing the data, for example, decompressing it, can have replaced the buffer
+		is_own := unsafe.SliceData(ld.data) == unsafe.SliceData(ld.own_buf)
+		self.add_to_cache(x, cached_image_data{data: ld.data[:ld.data_sz], is_reusable: is_own})
+	}
 	ld.buf = nil
 	ld.own_buf = nil
 	ld.data = nil
+	ld.original, ld.encoding = nil, image_raw
 	ld.buf_capacity = 0
 }

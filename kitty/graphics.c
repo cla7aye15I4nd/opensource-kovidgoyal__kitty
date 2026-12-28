@@ -27,6 +27,7 @@
 #include <math.h>
 
 #include <zlib.h>
+#include <zstd.h>
 #include <structmember.h>
 #include "png-reader.h"
 PyTypeObject GraphicsManager_Type;
@@ -684,6 +685,57 @@ err:
     return ok;
 }
 
+// Reverses the planar filter of o=p, see Filter() in tools/pixelzstd/filter.go.
+// planes has the h rows of w pixels of one channel after the other and is
+// modified, out receives the interleaved pixels.
+static void
+planar_unfilter(uint8_t *restrict planes, uint8_t *restrict out, const size_t w, const size_t h, const unsigned channels) {
+    const size_t sz = w * h;
+    for (unsigned c = 0; c < channels; c++) {
+        uint8_t *q = planes + c * sz;
+        for (size_t i = w; i < sz; i++) q[i] += q[i - w];
+    }
+    const uint8_t *restrict r = planes, *restrict g = planes + sz, *restrict b = planes + 2 * sz;
+    if (channels == 4) {
+        const uint8_t *restrict a = planes + 3 * sz;
+        for (size_t i = 0; i < sz; i++) {
+            out[4 * i] = r[i] + g[i];
+            out[4 * i + 1] = g[i];
+            out[4 * i + 2] = b[i] + g[i];
+            out[4 * i + 3] = a[i];
+        }
+    } else {
+        for (size_t i = 0; i < sz; i++) {
+            out[3 * i] = r[i] + g[i];
+            out[3 * i + 1] = g[i];
+            out[3 * i + 2] = b[i] + g[i];
+        }
+    }
+}
+
+// Decompress the data that was loaded, which must be exactly data_sz bytes long,
+// for o=s and o=p
+static bool
+inflate_zstd(LoadData *load_data, const uint8_t *buf, size_t bufsz, const bool is_planar) {
+    const size_t sz = load_data->data_sz;
+    uint8_t *decompressed = malloc(sz), *planes = is_planar ? malloc(sz) : NULL;
+    if (!decompressed || (is_planar && !planes)) fatal("Out of memory allocating decompression buffer");
+    bool ok = false;
+    const size_t n = ZSTD_decompress(is_planar ? planes : decompressed, sz, buf, bufsz);
+    if (ZSTD_isError(n)) ABRT(EINVAL, "Failed to decompress image data with error: %s", ZSTD_getErrorName(n));
+    if (n != sz) ABRT(EINVAL, "Image data size post decompression does not match expected size");
+    if (is_planar) planar_unfilter(planes, decompressed, load_data->width, load_data->height, load_data->is_opaque ? 3 : 4);
+    free_load_data(load_data);
+    load_data->buf_capacity = sz;
+    load_data->buf = decompressed;
+    load_data->buf_used = sz;
+    ok = true;
+err:
+    free(planes);
+    if (!ok) free(decompressed);
+    return ok;
+}
+
 static void
 png_error_handler(png_read_data *d UNUSED, const char *code, const char *msg) {
     set_command_failed_response(code, "%s", msg);
@@ -886,6 +938,13 @@ is_file_transmission(const unsigned char transmission_type) {
     return transmission_type == 'f' || transmission_type == 't' || transmission_type == 's';
 }
 
+// Whether errors that depend on the data must be reported with the generic image
+// file error: it was read from a file, by kitty or, with F=1, by the program.
+static bool
+hides_data_errors(const GraphicsCommand *g) {
+    return is_file_transmission(g->transmission_type) || g->from_file;
+}
+
 // Ask the boss if path is allowed to be read. This is deliberately based on
 // the path alone, so that it can be answered before the file is opened.
 static bool
@@ -1007,7 +1066,13 @@ load_image_data(
     switch (transmission_type) {
         case 'd': // direct
             if (load_data->buf_capacity - load_data->buf_used < g->payload_sz) {
-                if (load_data->buf_used + g->payload_sz > MAX_DATA_SZ || data_fmt != PNG) ABRT("EFBIG", "Too much data");
+                if (load_data->buf_used + g->payload_sz > MAX_DATA_SZ || data_fmt != PNG) {
+                    if (hides_data_errors(g)) {
+                        log_error("Too much image data");
+                        ABRT(IMAGE_FILE_ERROR_CODE, "%s", IMAGE_FILE_ERROR_MSG);
+                    }
+                    ABRT("EFBIG", "Too much data");
+                }
                 load_data->buf_capacity = MAX(MIN(2 * load_data->buf_capacity, MAX_DATA_SZ), load_data->buf_used + g->payload_sz);
                 load_data->buf = realloc(load_data->buf, load_data->buf_capacity);
                 if (load_data->buf == NULL) {
@@ -1061,7 +1126,7 @@ load_image_data(
 // when transmitting via a file report the generic image file error instead.
 #define ABRT_INSUFFICIENT_DATA(buf_used, data_sz)                                     \
     {                                                                                 \
-        if (is_file_transmission(g->transmission_type)) {                             \
+        if (hides_data_errors(g)) {                                                   \
             log_error("Insufficient image data: %zu < %zu", (buf_used), (data_sz));   \
             ABRT(IMAGE_FILE_ERROR_CODE, "%s", IMAGE_FILE_ERROR_MSG);                  \
         }                                                                             \
@@ -1074,7 +1139,7 @@ load_image_data(
 // generic image file error.
 static void
 mask_decode_error_for_file_transmission(const GraphicsCommand *g) {
-    if (is_file_transmission(g->transmission_type)) {
+    if (hides_data_errors(g)) {
         log_error("Failed to decode image file data with error: %s", command_response);
         set_command_failed_response(IMAGE_FILE_ERROR_CODE, "%s", IMAGE_FILE_ERROR_MSG);
     }
@@ -1095,6 +1160,18 @@ process_image_data(GraphicsManager *self, Image *img, const GraphicsCommand *g, 
             case 'z':
                 IB;
                 if (!inflate_zlib(&self->currently_loading, buf, bufsz)) {
+                    self->currently_loading.loading_completed_successfully = false;
+                    mask_decode_error_for_file_transmission(g);
+                    return NULL;
+                }
+                break;
+            case 's':
+            case 'p':
+                // the pixels of PNG images are not known until they are decoded
+                if (data_fmt == PNG) ABRT("EINVAL", "zstd compression cannot be used with PNG images");
+                if (g->compressed == 'p' && self->currently_loading.indexed_px_sz) ABRT("EINVAL", "The planar filter cannot be used with indexed color images");
+                IB;
+                if (!inflate_zstd(&self->currently_loading, buf, bufsz, g->compressed == 'p')) {
                     self->currently_loading.loading_completed_successfully = false;
                     mask_decode_error_for_file_transmission(g);
                     return NULL;
@@ -1334,6 +1411,7 @@ supported_keys_for_query(const GraphicsCommand *g) {
             ECHO_UINT('S', data_sz);
             ECHO_UINT('O', data_offset);
             if (g->usage_hints && !(g->usage_hints & ~GRAPHICS_USAGE_HINT_TRANSIENT)) print(",N=%u", g->usage_hints);
+            ECHO_ONE('F', from_file);
             if (action == 'f') {
                 ECHO_UINT('x', x_offset);
                 ECHO_UINT('y', y_offset);
@@ -2521,6 +2599,11 @@ handle_animation_frame_load_command(GraphicsManager *self, GraphicsCommand *g, I
     const unsigned long bytes_per_pixel = load_data->is_opaque ? 3 : 4;
     if (load_data->data_sz < bytes_per_pixel * load_data->width * load_data->height)
         ABRT("ENODATA", "Insufficient image data %zu < %zu", load_data->data_sz, bytes_per_pixel * g->data_width * g->data_height);
+    // the size of a PNG image comes from its data, which must not be told to the client when it was read from a file
+    if (fmt == PNG && hides_data_errors(g) && (load_data->width > img->width || load_data->height > img->height)) {
+        log_error("PNG frame of size %ux%u is larger than the image: %ux%u", load_data->width, load_data->height, img->width, img->height);
+        ABRT(IMAGE_FILE_ERROR_CODE, "%s", IMAGE_FILE_ERROR_MSG);
+    }
     if (load_data->width > img->width) ABRT("EINVAL", "Frame width %u larger than image width: %u", load_data->width, img->width);
     if (load_data->height > img->height) ABRT("EINVAL", "Frame height %u larger than image height: %u", load_data->height, img->height);
     if (is_new_frame && cache_size(self) + load_data->data_sz > self->storage_limit * 5) {
@@ -2548,14 +2631,11 @@ handle_animation_frame_load_command(GraphicsManager *self, GraphicsCommand *g, I
         Frame *frames = realloc(img->extra_frames, sizeof(img->extra_frames[0]) * (img->extra_framecnt + 1));
         if (!frames) ABRT("ENOMEM", "Out of memory");
         img->extra_frames = frames;
-        img->extra_framecnt++;
         frame = img->extra_frames + frame_number - 2;
         if (g->other_frame_number) {
+            // the new frame is not counted yet, so it cannot be drawn over itself
             Frame *other_frame = frame_for_number(img, g->other_frame_number);
-            if (!other_frame) {
-                img->extra_framecnt--;
-                ABRT("EINVAL", "No frame with number: %u found", g->other_frame_number);
-            }
+            if (!other_frame) ABRT("EINVAL", "No frame with number: %u found", g->other_frame_number);
             if (other_frame->base_frame_id && reference_chain_too_large(img, other_frame)) {
                 // since there is a long reference chain to render this frame, make
                 // it a fully coalesced key frame, for performance
@@ -2594,6 +2674,7 @@ handle_animation_frame_load_command(GraphicsManager *self, GraphicsCommand *g, I
             }
         }
         *frame = transmitted_frame;
+        img->extra_framecnt++;
         if (!add_load_data_to_cache(self, img, frame->id, frame->transient)) {
             img->extra_framecnt--;
             if (PyErr_Occurred()) PyErr_Print();
@@ -3767,8 +3848,14 @@ grman_handle_command(GraphicsManager *self, const GraphicsCommand *g, const uint
         case 't':
         case 'T':
         case 'q': {
-            uint32_t iid = g->id, q_iid = iid;
-            bool is_query = g->action == 'q';
+            uint32_t iid = g->id, q_iid = iid, quiet = g->quiet;
+            // the later chunks of a query have neither its action nor its id
+            const bool is_query_chunk = !g->action && self->currently_loading.loading_for.image_id && self->currently_loading.start_command.action == 'q';
+            if (is_query_chunk) {
+                q_iid = self->currently_loading.query_id;
+                if (!quiet) quiet = self->currently_loading.start_command.quiet;
+            }
+            const bool is_query = g->action == 'q' || is_query_chunk;
             if (is_query) {
                 iid = 0;
                 if (!q_iid) {
@@ -3788,13 +3875,16 @@ grman_handle_command(GraphicsManager *self, const GraphicsCommand *g, const uint
             }
             Image *image = handle_add_command(self, g, payload, is_dirty, iid, is_query, 0);
             if (!self->currently_loading.loading_for.image_id) free_load_data(&self->currently_loading);
+            // the image of a query is needed until all its chunks arrive
+            const bool is_loading = self->currently_loading.loading_for.image_id != 0;
+            if (is_loading) self->currently_loading.query_id = is_query ? q_iid : 0;
             GraphicsCommand *lg = &self->currently_loading.start_command;
             if (g->quiet) lg->quiet = g->quiet;
-            if (is_query) ret = finish_command_response(&(const GraphicsCommand){.id = q_iid, .quiet = g->quiet}, image != NULL);
+            if (is_query) ret = finish_command_response(&(const GraphicsCommand){.id = q_iid, .quiet = quiet}, image != NULL);
             else ret = finish_command_response(lg, image != NULL);
             if (lg->action == 'T' && image && image->root_frame_data_loaded) handle_put_command(self, lg, c, is_dirty, image, cell);
             id_type added_image_id = image ? image->internal_id : 0;
-            if (g->action == 'q') remove_images(self, add_trim_predicate, 0);
+            if (is_query && !is_loading) remove_images(self, add_trim_predicate, 0);
             if (self->used_storage > self->storage_limit) apply_storage_quota(self, self->storage_limit, added_image_id);
             break;
         }

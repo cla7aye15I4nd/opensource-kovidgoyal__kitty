@@ -1183,9 +1183,11 @@ def get_fallback_font(text: str, bold: bool, italic: bool) -> Any:
     pass
 
 def create_test_font_group(sz: float, dpix: float, dpiy: float) -> tuple[int, int, int]: ...
+def strip_kitty_ansi(text: str) -> str:
+    pass
 
 class HistoryBuf:
-    def pagerhist_as_text(self, upto_output_start: bool = False) -> str:
+    def pagerhist_as_text(self, upto_output_start: bool = False, strip_escape_codes: bool = False, strip_wrap_markers: bool = False) -> str:
         pass
 
     def pagerhist_as_bytes(self) -> bytes:
@@ -1237,6 +1239,7 @@ class Screen:
     color_profile: ColorProfile
     columns: int
     lines: int
+    write_buf_used: int
     focus_tracking_enabled: bool
     historybuf: HistoryBuf
     linebuf: LineBuf
@@ -1350,6 +1353,9 @@ class Screen:
         pass
 
     def resize(self, width: int, height: int) -> None:
+        pass
+
+    def send_large_reply_to_child(self, code: int, payloads: list[bytes]) -> bool:
         pass
 
     def send_escape_code_to_child(self, code: int, text: Union[str, bytes, Tuple[Union[str, bytes], ...]]) -> bool:

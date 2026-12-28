@@ -9,8 +9,8 @@ from types import MethodType, SimpleNamespace
 from typing import Any, cast
 from unittest.mock import Mock, patch
 
+from kitty.domains_conf import DomainsConf
 from kitty.fast_data_types import Screen
-from kitty.options.utils import NamedDomain
 from kitty.os_window_size import WindowSize, WindowSizes, initial_window_size_func
 from kitty.session import close_session_with_confirm, get_os_window_sizing_data, parse_session, save_as_session
 
@@ -619,7 +619,7 @@ class TestSessions(BaseTest):
         saved = Window.as_launch_command(cast(Window, window), default_save_as_session_opts(), '', serialized=SerializedChild())[1:]
         self.ae(domain_for(*saved), 'local:a')
         self.ae(domain_window(), ('mail', 'ABC'))
-        opts.domain = {'name': NamedDomain('local:b')}
+        opts.domains_conf = DomainsConf({'name': 'local:b'})
         self.ae(domain_for('--domain=name'), 'local:b')
         self.ae(domain_for('--domain=.'), '')
         source = SimpleNamespace(id=1, effective_session_name='', child=SimpleNamespace(remote_domain='', domain_address='local:src', domain_group='mail'))
@@ -919,6 +919,8 @@ class TestSessions(BaseTest):
         # A running command is restored with all its output
         self.ae(restored_lines(prompt + b'$ tail -f log\r\n' + output + b'a\r\nb'), ['$ tail -f log', 'a', 'b'])
 
+        # Lines with only sized text are not blank
+        self.ae(restored_lines(b'a\r\n\x1b]66;w=2;b\a\x1b]8;;http://a.b\x1b\\\x1b]66;w=2;c\a\x1b]8;;\x1b\\\r\n'), ['a', 'bc'])
         # Shell integration marks are not restored, so restored output is not treated as the output of a command
         src = self.create_screen(cols=20, lines=6, scrollback=50)
         parse_bytes(src, prompt + b'$ ls\r\n' + output + b'a\r\n' + prompt + b'$ ')

@@ -1334,9 +1334,12 @@ def recv_frame(s):
     assert not more, 'fds must arrive with the first byte of a message'
     return data, fds
 
-def domain():
+def domain(buffer_size=0):
     a, b = socket.socketpair()
     b.settimeout(10)
+    if buffer_size:
+        a.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, buffer_size)
+        b.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, buffer_size)
     return cm.inject_peer(a.detach(), True), b
 """
 
@@ -1491,22 +1494,29 @@ for i in range(200):
     assert deaths == [(2, False, 0, True)], deaths
     s.close()
 
-# requests made just before quitting are sent
-pid, s = domain()
-big = os.urandom(1024 * 1024)
-assert send_message_to_domain(pid, big)
+# requests made just before quitting are sent. kitty waits only a short while
+# for this when quitting, so the reader must be running before then and, as the
+# default buffers are tiny on macOS, must not need many reads.
+pid, s = domain(256 * 1024)
+big = os.urandom(1024 * 1024)  # does not fit in the buffers
 # read in another process as shutdown_monitor() does not release the GIL. The
 # child only reads, so it is safe to fork, even though the I/O thread is running.
 # It reports over a pipe as the I/O thread can reap it.
+start_r, start_w = os.pipe()
 result_r, result_w = os.pipe()
 import warnings
 with warnings.catch_warnings():
     warnings.simplefilter('ignore', DeprecationWarning)
     child = os.fork()
 if child == 0:
+    os.write(result_w, b'r')
+    os.read(start_r, 1)
     os.write(result_w, b'y' if recv_frame(s) == (big, []) else b'n')
     os._exit(0)
 os.close(result_w)
+assert os.read(result_r, 1) == b'r'
+assert send_message_to_domain(pid, big)
+os.write(start_w, b's')
 cm.shutdown_monitor()
 assert os.read(result_r, 1) == b'y'
 print('ok', flush=True)
@@ -1546,6 +1556,35 @@ os._exit(0)
 """
 
 
+MONITOR_MANY_PROCESSES = (
+    MONITOR_EXITED_PROCESS.partition('p = ')[0]
+    + """
+r, w = os.pipe()
+pids = [subprocess.Popen(['/bin/cat'], stdin=r, stdout=subprocess.DEVNULL, start_new_session=True) for i in range(100)]
+pids = {p.pid: p for p in pids}
+for pid in pids: monitor_pid(pid)
+os.close(r), os.close(w)
+def is_running(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+deadline = time.monotonic() + 10
+while any(map(is_running, pids)):
+    assert time.monotonic() < deadline, 'not reaped'
+    time.sleep(0.001)
+while len(deaths) < len(pids):
+    report_reaped_pids()
+    assert time.monotonic() < deadline, f'only {len(deaths)} deaths reported'
+    time.sleep(0.001)
+assert dict(deaths) == dict.fromkeys(pids, 0), deaths
+print('ok', flush=True)
+os._exit(0)
+"""
+)
+
+
 class TestTalkThread(BaseTest):
     def run_script(self, script, *args):
         # runpy executes code inside a function, so functions in it cannot see its
@@ -1561,6 +1600,9 @@ class TestTalkThread(BaseTest):
 
     def test_monitor_pid_of_exited_process(self):
         self.run_script(MONITOR_EXITED_PROCESS)
+
+    def test_monitor_pid_of_many_processes(self):
+        self.run_script(MONITOR_MANY_PROCESSES)
 
     def test_domain_windows(self):
         self.assertEqual('', self.run_script(DOMAIN_CONNECTION_PRELUDE + DOMAIN_WINDOWS))

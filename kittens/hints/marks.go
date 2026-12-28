@@ -203,16 +203,6 @@ func linenum_group_processor(gd map[string]string) {
 var PostProcessorMap = sync.OnceValue(func() map[string]PostProcessorFunc {
 	return map[string]PostProcessorFunc{
 		"url": func(text string, s, e int) (int, int) {
-			if s > 4 && text[s-5:s] == "link:" { // asciidoc URLs
-				url := text[s:e]
-				idx := strings.LastIndex(url, "[")
-				if idx > -1 {
-					e -= len(url) - idx
-				}
-			}
-			for e > 1 && is_punctuation(char_before(text, e)) { // remove trailing punctuation
-				e--
-			}
 			// truncate url at closing bracket/quote, looking only in the URL
 			// so that it is never extended into the text after it
 			if s > 0 && e <= len(text) {
@@ -224,9 +214,8 @@ var PostProcessorMap = sync.OnceValue(func() map[string]PostProcessorFunc {
 					}
 				}
 			}
-			// reStructuredText URLs
-			if e > 3 && text[e-2:e] == "`_" {
-				e -= 2
+			for e > 1 && is_punctuation(char_before(text, e)) { // remove trailing punctuation
+				e--
 			}
 			return s, e
 		},
@@ -326,7 +315,7 @@ func url_excluded_characters_as_ranges_for_regex(extra_excluded string) string {
 	slices.SortFunc(ranges, func(a, b cr) int { return int(a.start - b.start) })
 	var prev rune = -1
 	for _, cr := range ranges {
-		if cr.start-1 > prev+1 {
+		if cr.start-1 >= prev+1 {
 			ans.WriteString(regexp.QuoteMeta(string(prev + 1)))
 			ans.WriteRune('-')
 			ans.WriteString(regexp.QuoteMeta(string(cr.start - 1)))
@@ -372,6 +361,8 @@ func url_excluded_characters_as_ranges_for_regex(extra_excluded string) string {
 	w(0xEFFFF)
 	w(0xFFFFE)
 	w(0xFFFFF)
+	w(0x10FFFE)
+	w(0x10FFFF)
 
 	if strings.Contains(extra_excluded, "-") {
 		extra_excluded = strings.ReplaceAll(extra_excluded, "-", "")
@@ -382,6 +373,19 @@ func url_excluded_characters_as_ranges_for_regex(extra_excluded string) string {
 	ans.WriteString(extra_excluded)
 	return ans.String()
 
+}
+
+// The pattern matching URLs. Square brackets are matched only around an IPv6
+// address used as the host, elsewhere they end the URL.
+func url_pattern(prefixes, excluded_characters string) string {
+	url_char := `[^` + url_excluded_characters_as_ranges_for_regex(excluded_characters) + `]`
+	rest := url_char + `{3,}`
+	if !strings.ContainsAny(excluded_characters, `[]`) {
+		userinfo_char := `[^` + url_excluded_characters_as_ranges_for_regex(excluded_characters+`/?#`) + `]`
+		ipv6_host := `\[[0-9a-fA-F.]*:[0-9a-fA-F:.]*(?:%[0-9a-zA-Z_.~-]+)?\]`
+		rest = fmt.Sprintf(`(?:(?:%s*@)?%s%s*|%s)`, userinfo_char, ipv6_host, url_char, rest)
+	}
+	return fmt.Sprintf(`(?:%s)://%s`, prefixes, rest)
 }
 
 func functions_for(opts *Options) (pattern string, post_processors []PostProcessorFunc, group_processors []GroupProcessorFunc, err error) {
@@ -411,7 +415,7 @@ func functions_for(opts *Options) (pattern string, post_processors []PostProcess
 			}
 		}
 		prefixes := strings.Join(utils.Map(regexp.QuoteMeta, url_prefixes.AsSlice()), "|")
-		pattern = fmt.Sprintf(`(?:%s)://[^%s]{3,}`, prefixes, url_excluded_characters_as_ranges_for_regex(url_excluded_characters))
+		pattern = url_pattern(prefixes, url_excluded_characters)
 		post_processors = append(post_processors, PostProcessorMap()["url"])
 	case "path":
 		pattern = path_regex()
@@ -668,7 +672,7 @@ func mark_words(text string, opts *Options) (ans []Mark) {
 
 	for {
 		ch, size := utf8.DecodeRuneInString(left)
-		if ch == utf8.RuneError {
+		if size == 0 { // end of text, invalid bytes are treated like any other non-word character
 			break
 		}
 		if allowed_chars[ch] || is_word_char(ch, current_run.chars) {

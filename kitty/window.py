@@ -126,7 +126,6 @@ from .utils import (
     escape_for_display_to_user,
     is_same_executable,
     key_val_matcher,
-    kitty_ansi_sanitizer_pat,
     log_error,
     open_cmd,
     open_url,
@@ -563,11 +562,7 @@ def ignored_when_read_only[**P](func: Callable[Concatenate['Window', P], None]) 
 
 
 def pagerhist(screen: Screen, as_ansi: bool = False, add_wrap_markers: bool = True, upto_output_start: bool = False) -> str:
-    pht = screen.historybuf.pagerhist_as_text(upto_output_start)
-    if pht and (not as_ansi or not add_wrap_markers):
-        sanitizer = text_sanitizer(as_ansi, add_wrap_markers)
-        pht = sanitizer(pht)
-    return pht
+    return screen.historybuf.pagerhist_as_text(upto_output_start, not as_ansi, not add_wrap_markers)
 
 
 def as_text(
@@ -689,24 +684,6 @@ def load_paste_filter() -> Callable[[str], str]:
             return text
 
     return func
-
-
-def text_sanitizer(as_ansi: bool, add_wrap_markers: bool) -> Callable[[str], str]:
-    pat = kitty_ansi_sanitizer_pat()
-    ansi, wrap_markers = not as_ansi, not add_wrap_markers
-
-    def remove_wrap_markers(line: str) -> str:
-        return line.replace('\r', '')
-
-    def remove_sgr(line: str) -> str:
-        return str(pat.sub('', line))
-
-    def remove_both(line: str) -> str:
-        return str(pat.sub('', line.replace('\r', '')))
-
-    if ansi:
-        return remove_both if wrap_markers else remove_sgr
-    return remove_wrap_markers
 
 
 def cmd_output(
@@ -2058,14 +2035,15 @@ class Window:
             # containers can have the same hostname as this computer
             is_remote = True
         elif is_remote is None and purl.netloc:
-            from .utils import get_hostname
+            from .utils import is_local_netloc
 
-            remote_hostname = purl.netloc.partition(':')[0]
-            is_remote = bool(remote_hostname) and remote_hostname not in (get_hostname(), 'localhost')
+            is_remote = not is_local_netloc(purl.netloc)
         if not is_remote:
             return False
         # No hostname or localhost means the machine the program runs on, which is not known
-        netloc = '' if purl.netloc.partition(':')[0] in ('', 'localhost') else purl.netloc
+        from .utils import host_of_netloc, is_loopback_name
+
+        netloc = '' if is_loopback_name(host_of_netloc(purl.netloc)) else purl.netloc
         self.handle_remote_file(netloc, unquote(purl.path))
         return True
 

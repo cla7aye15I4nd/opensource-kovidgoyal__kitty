@@ -14,7 +14,7 @@ from functools import partial
 from glob import glob
 from types import SimpleNamespace
 
-from kitty.constants import kitty_exe
+from kitty.constants import kitty_exe, read_kitty_resource
 
 from .base import BaseTest
 
@@ -309,11 +309,13 @@ def remembered(): return bool(glob(os.path.join(tdir, 'cache/domains/*.ssh')))
 flag = os.path.join(tdir, 'login')
 open(flag, 'w').close()
 image = sys.argv[1] + '-image'
+# compressible, so that it is sent compressed, by the daemon reading the file and with the state of the screen
+image_data = bytes((x + y + c) & 255 for y in range(32) for x in range(33) for c in range(3))
 with open(image, 'wb') as f:
-    f.write(b'abc' * 16)
+    f.write(image_data)
 name = standard_b64encode(image.encode()).decode()
 os.environ['LOCAL_VAR'] = 'x'
-w = new_window(f"echo $HOME:$KITTY_DOMAIN:$LOCAL_VAR:$TERM; printf '\\033_Ga=T,f=24,s=4,v=4,t=f,i=7;{name}\\033\\\\'; read x; echo got; read y; exit 3")
+w = new_window(f"echo $HOME:$KITTY_DOMAIN:$LOCAL_VAR:$TERM; printf '\\033_Ga=T,f=24,s=33,v=32,t=f,i=7;{name}\\033\\\\'; read x; echo got; read y; exit 3")
 flood = new_window('exec yes')
 wait_for(lambda: login is not None and 'Password:' in text(login), 'the password prompt')
 assert 'Connecting to' in text(w) and login.title.startswith('Log in to'), text(w)
@@ -326,7 +328,7 @@ with open(os.path.join(tdir, 'ssh-args')) as f:
     args = f.read()
 assert '-o Compression=yes' in args and args.endswith(' -T -l me -p 23 host.test\\n'), args
 assert remembered()
-assert w.screen.grman.image_for_client_id(7)['data'] == b'abc' * 16
+assert w.screen.grman.image_for_client_id(7)['data'] == image_data
 write(w, b'\\n')
 wait_for(lambda: 'got' in text(w), 'input')
 pid = w.child.root_pid
@@ -350,6 +352,7 @@ def wait_for_reconnect():
     wait_for(is_connected, 'reconnection')
     wait_for(lambda: 'got' in text(w) and 'onnected' not in text(w), 'the screen to be restored')
     assert w.child.root_pid == pid and w.screen.grman.image_count == 1 and w.child.connection_error is None
+    assert w.screen.grman.image_for_client_id(7)['data'] == image_data
 
 # the user is not interrupted
 lose_connection()
@@ -969,7 +972,8 @@ os._exit(0)
 REMOTE_CONTROL_COMMANDS = """
 from kitty.boss import Boss as RealBoss
 from kitty.constants import kitten_exe
-from kitty.options.utils import NamedDomain
+from kitty.domains_conf import parse_domains_conf
+from kitty.fast_data_types import get_options
 from kitty.types import AsyncResponse
 from kitty.fast_data_types import EllipticCurveKey
 BaseTest().set_options({'shell_integration': frozenset({'disabled'}), 'remote_control_password': {'pw': ('ls',)}})
@@ -1002,12 +1006,12 @@ def enter(w): boss.child_monitor.needs_write(w.id, b'\\r')
 run('ls', 'Remote control is disabled')
 assert not received
 # allowed for all windows in the domain, unless the window has restrictions of its own
-def allow_in_domain(*allowed):
-    BaseTest().set_options({'shell_integration': frozenset({'disabled'}), 'remote_control_password': {'pw': ('ls',)}, 'domain': {
-        str(i): NamedDomain(a, x) for i, (a, x) in enumerate(allowed)}})
-allow_in_domain((address + 'x', True))
+def allow_in_domain(*lines):
+    BaseTest().set_options({'shell_integration': frozenset({'disabled'}), 'remote_control_password': {'pw': ('ls',)}})
+    get_options().domains_conf = parse_domains_conf(lines)
+allow_in_domain(f'domain {address}x', 'allow_remote_control yes')
 run('ls', 'Remote control is disabled')
-allow_in_domain((address, False), (address, True))
+allow_in_domain(f'domain {address}', f'domain {address}', 'allow_remote_control yes')
 w = run('ls', 'a response')
 run('ls', 'Remote control disallowed by window specific password', allow_remote_control=True, remote_control_passwords={'other': ('ls',), '!': ()})
 run('ls', 'Remote control is disabled', remote_control_passwords={'other': ('ls',)})
@@ -1765,9 +1769,38 @@ class TestDomains(BaseTest):
         problems('spoofed')
         self.ae(len(shown), 1)
 
+    def test_domains_conf(self):
+        # must match TestDomainsConf
+        from kitty.domains_conf import parse_domains_conf
+        from kitty.options.utils import parse_domain_address
+
+        tc = json.loads(read_kitty_resource('domains_conf.json', __name__.rpartition('.')[0]))
+        bad_lines = []
+        conf = parse_domains_conf(tc['conf'], bad_lines)
+        self.ae(dict(conf.aliases), tc['aliases'])
+        self.ae([x.number for x in bad_lines], tc['bad_lines'])
+        for spec, allowed in tc['allowed'].items():
+            self.ae(conf.block_for(parse_domain_address(spec)).allow_remote_control, allowed, spec)
+
+    def test_loading_domains_conf(self):
+        from unittest.mock import patch
+
+        from kitty.config import load_config
+
+        with tempfile.TemporaryDirectory() as tdir, patch('kitty.constants.config_dir', tdir):
+            for name, text in {'domains.conf': 'include a.conf\nalias bad x\n', 'a.conf': 'alias work local:w\n'}.items():
+                with open(os.path.join(tdir, name), 'w') as f:
+                    f.write(text)
+            bad_lines = []
+            opts = load_config(accumulate_bad_lines=bad_lines)
+            self.ae(dict(opts.domains_conf.aliases), {'work': 'local:w'})
+            self.ae([(x.number, x.file) for x in bad_lines], [(2, os.path.join(tdir, 'domains.conf'))])
+
     def test_domain_address(self):
         from kitty.domains import address_of_domain, names_of_domain
-        from kitty.options.utils import NamedDomain, domain, parse_domain_address
+        from kitty.domains_conf import parse_domains_conf
+        from kitty.fast_data_types import get_options
+        from kitty.options.utils import parse_domain_address
 
         # must match TestDomainAddress
         home = os.path.expanduser('~')
@@ -1809,19 +1842,8 @@ class TestDomains(BaseTest):
         )  # fmt: skip
         for spec in ('local', 'x:y', 'unix:', 'unix:rel', 'local:a\nb', 'unix:@', 'tcp://h:1', *bad_ssh, *bad_containers):
             self.assertRaises(ValueError, parse_domain_address, spec)
-        # must match TestDomainOption
-        for spec, name, expected, allowed in (
-            ('work  local:my work', 'work', 'local:my work', False),
-            ('x podman://c --a b', 'x', 'podman://c --a b', False),
-            ('--allow-remote-control  x ssh://h -v', 'x', 'ssh://h -v', True),
-            ('--allow-remote-control x local:', 'x', 'local:', True),
-            ('x exec:c --allow-remote-control -- a b c', 'x', 'exec:c --allow-remote-control -- a b c', False),
-        ):
-            self.ae(tuple(domain(spec, ())), ((name, NamedDomain(parse_domain_address(expected), allowed)),))
-        flag = '--allow-remote-control'
-        for spec in ('work', 'a:b local:', '. local:', 'work rel', '--x work local:', flag, f'{flag} x', f'{flag}=y x local:', f'{flag}x local:'):
-            self.assertRaises(ValueError, lambda: tuple(domain(spec, ())))
-        self.set_options({'domain': {'work': NamedDomain('local:w')}})
+        self.set_options()
+        get_options().domains_conf = parse_domains_conf(('alias work local:w',))
         self.ae(address_of_domain('work'), 'local:w')
         self.ae(address_of_domain('local:x'), 'local:x')
         self.ae(names_of_domain('local:w'), ('work',))

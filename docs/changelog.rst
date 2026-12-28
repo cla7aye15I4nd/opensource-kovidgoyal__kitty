@@ -125,6 +125,19 @@ Detailed list of changes
 1.0.0 [future]
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
+- Graphics protocol: Add :rfc:`Zstandard <8878>` compression of image data, with an
+  optional filter that compresses photographs much better, using ``o=s`` and
+  ``o=p``. Domains use it to send less image data when attaching over slow
+  links. Building kitty now needs ``libzstd``
+
+- Graphics protocol: Do not report the size of a PNG file when it is too large to
+  be used as an animation frame
+
+- Graphics protocol: Add the ``F=1`` key, for programs that send the contents of
+  files, to not report why they could not be loaded
+
+- Graphics protocol: Fix queries sent in chunks not being replied to
+
 - Run programs in :doc:`domains </kittens/daemon>` so that they keep running
   when kitty quits or is updated, using :option:`launch --domain`. Use
   :ac:`connect_domain` or :ref:`kitty +connect <domain_connect_cli>` to get their
@@ -133,8 +146,8 @@ Detailed list of changes
   podman, docker, distrobox, toolbox, kubectl, incus, LXD or any other command. They can be used in session files with the new ``domain``
   keyword and can be :ref:`viewed read-only <domain_read_only>` by other kitty
   instances. Use :code:`kitten domain` to list them. The shell, shell
-  integration, environment variables, working directory, colors and files to
-  copy can be specified per domain in :ref:`domains.conf <domain_config>`
+  integration, environment variables, working directory, colors, files to
+  copy, remote control permission and short aliases can be specified in :ref:`domains.conf <domain_config>`
   (:iss:`11109`)
 
 - New rendering engine: kitty now renders with **Metal** on macOS and
@@ -317,7 +330,8 @@ Detailed list of changes
   ``@``, ``copy`` of ``~/`` paths and an absolute :opt:`kitten-ssh.remote_dir`
   (:pull:`11018`, :pull:`11201`, :pull:`11203`)
 
-- diff kitten: Fix searching, copying selected text, detection of renamed files,
+- diff kitten: Fix searching, including scrolling to matches on the last page,
+  copying selected text, detection of renamed files,
   highlighting of changes within lines, comparing symlinks to directories,
   showing the names of remote hosts that contain a hyphen and failing on
   directory trees containing broken symlinks or symlinks to directories
@@ -342,12 +356,32 @@ Detailed list of changes
   working directory settings for background processes (:pull:`11004`,
   :pull:`11194`, :pull:`11206`)
 
+- Fix the error not being shown when a background process that is given data on
+  its STDIN cannot be run
+
+- Remote control: Fix ``kitten @ run`` and
+  :option:`kitten @ launch --wait-for-child-to-exit` with ``--type=background``
+  sometimes never finishing, when the program exits quickly
+
+- Fix kitty failing to start if :opt:`env` is used with ``read_from_shell`` and the
+  shell is not executable
+
 - :ac:`save_as_session`: Document that with ``--use-foreground-process``, output
   from a running program can change which command is saved
+
+- Kittens: Fix the rest of an included config file being ignored after a line longer
+  than 64KB
+
+- Fix lines longer than 64KB breaking running of scripts without a shebang and reading
+  of MIME type and ssh settings
 
 - fish completion: Fix files not being completed when the word being completed
   contains quotes or backslashes, for example, inside a directory with a space
   in its name (:pull:`11230`)
+
+- Fix :doc:`marks <marks>` in the scrollback staying highlighted after the marker
+  is removed and scrolling down to the next mark skipping the newest line of the
+  scrollback
 
 - choose-files kitten: Make the handling of ignore files match git more closely.
   Respect :file:`.gitignore` and :file:`info/exclude` files in git worktrees and
@@ -355,11 +389,107 @@ Detailed list of changes
   rules of a repository inside repositories nested in it, and allow negated
   patterns to override the rules from other ignore files (:pull:`11231`)
 
+- Fix input method pre-edit text not being redrawn when the line under it scrolls and
+  being drawn as line drawing characters when a program uses them
+
+- Fix text after a private use character followed by a space more than one cell wide
+  being drawn too far to the left
+
+- Fix flags drawn after moving the cursor past cells without any text being drawn as
+  two separate letters
+
+- Fix text being lost or joined to the text before it when it comes after a character that
+  could not be drawn, such as a combining character that does not fit in its cell
+
+- Fix carriage returns, line feeds and other control characters being drawn as symbols
+  when the null mapping charset is selected with ``ESC ( U``
+
+- Scroll by one line for the ``SU`` and ``SD`` escape codes with a count of zero
+
+- Graphics protocol: Do not scroll the scroll region when an image is placed below it
+
+- Fix lines that are moved next to a wrapped line by scrolling, inserting or deleting lines
+  being joined to it when resizing or copying
+
+- Fix a line being joined to the next one when resizing after characters are deleted in it
+
+- Fix blanks at the end of wrapped lines being missing from the text of the screen,
+  for example in the scrollback pager, and from copied text
+
+- Fix missing and extra line breaks when copying a selection that has rows without
+  any selected text
+
+- Fix extra spaces in copied text and in the text of the screen after a tab that is split
+  between two lines when resizing
+
+- Fix detected URLs ending at a wide character that is wrapped to the next line
+
+- Fix resizing moving the cursor out of a blank line that is between lines of text and
+  sometimes leaving a ``<`` in that line
+
+- Fix sized text being left out of the plain text of the scrollback, popups and windows
+  restored after logging out
+
+- Fix the text of multiline characters sometimes being repeated in the scrollback
+
+- Remote control: Fix ``kitten @ set-spacing`` on an OS window dock not resizing
+  the windows in the other tabs of the OS window until they are focused
+
+- Fix parts of the area around the tab bar not being drawn after changing the margins
+  of the tab bar and reloading the config
+
+- Linux: Fix desktop notifications with an expiry time longer than 24 days not
+  being shown
+
+- bash integration: Fix ``set -e`` or ``set -u`` in the bash startup files breaking the
+  integration or making the shell exit
+
+- Fix kitty freezing while the :doc:`transfer </kittens/transfer>` kitten
+  receives large files
+
+- Fix kitty freezing while a program reads large amounts of data, such as images,
+  from the clipboard, and parts of very large clipboard data being lost
+
+- transfer kitten: Fix files whose names are not valid UTF-8 not being transferred
+
+- choose-files kitten: Fix crashes in small windows and when there are no results, and
+  selecting a range of files using the wrong starting file
+
+- choose-files kitten: Fix files missing from the results when typing while the
+  filesystem is being scanned
+
+- Kittens: Fix pasting of large text being slow and backspace corrupting passwords
+  that have non-ASCII characters
+
+- remote-file kitten: Fix the end of pasted text being used as the answer to a question
+
+- Fix the transfer and choose-files kittens leaving temporary files behind when the
+  window they are running in is closed
+
+- Kittens: Fix the encoding of keys that are not ASCII sent to programs
+
+- bash integration: Fix kitty using the working directory last reported by a program
+  such as ssh for new windows, after the program exits
+
+- Shell integration: Do not report a working directory containing control characters,
+  which allowed a directory name to send escape codes to the terminal
+
+- Fix long titles in a vertical tab bar with the ``fade`` style moving the other tabs
+  when :opt:`tab_title_max_lines` is more than one
+
+- diff kitten: Fix high CPU usage until the terminal replies to its queries
+
 - Linux: Fix italic glyphs that extend to the left of their cell, such as ``m``
   in some fonts, having too much of their left edge cut off
 
 - Fix the right edge of some glyphs being cut off in right aligned or centered
   fractionally scaled text
+
+- Fix extending a multi-line selection, by default with a right click, sometimes
+  moving the end that is further away
+
+- Fix the part of a hyperlink on the last line of the screen not being underlined
+  when hovering over its other lines
 
 - Graphics protocol: :ref:`Specify <graphics_resize>` how images behave when the
   window is resized or the font size changes: they now move with the text they
@@ -380,6 +510,10 @@ Detailed list of changes
   behind every time a new window could not be created because there are already
   too many windows. Sessions that only partly fit now create as many of their
   windows as possible (:iss:`11244`)
+
+- When checking if a ``file://`` URL is on this computer, ignore the case of
+  the hostname, a trailing dot and any user name or port. Drag and drop to
+  terminal programs now also reads URLs that have the hostname of this computer
 
 - Clicking a ``file://`` URL that is in the text, rather than a hyperlink, no
   longer opens the file on this computer when it is on another one, instead the
@@ -419,6 +553,12 @@ Detailed list of changes
   supported, so editing fails with ``edit-in-kitty`` older than 1.0.0, such as on
   remote computers, until it is updated, for example with ``kitten
   update-self``
+
+- Graphics protocol: Fix an animation frame that names itself as the frame to be
+  drawn over being accepted, after which reading its data failed
+
+- :code:`kitten update-self`: Fix the download progress showing a stray ``%s``
+  when the server does not send the size of the file
 
 
 0.51.1 [2026-11-23]

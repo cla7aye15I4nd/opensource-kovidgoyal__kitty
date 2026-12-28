@@ -181,6 +181,9 @@ func (img *graphics_image) change_gap(f *graphics_frame, gap int32) {
 	img.animation_duration += uint64(f.gap)
 }
 
+// The most frames that are followed from a frame to those it is drawn over
+const max_frame_chain_length = 33
+
 // The pixels of a frame that is not drawn over another. Matches get_coalesced_frame_data_standalone()
 func (img *graphics_image) get_coalesced_frame_data_standalone(f *graphics_frame, frame_data []byte) coalesced_frame_data {
 	ans := coalesced_frame_data{transient: f.transient}
@@ -216,7 +219,7 @@ func (img *graphics_image) get_coalesced_frame_data_standalone(f *graphics_frame
 // The pixels of a frame, with the frames it is drawn over applied. The buf is nil if there are none.
 // Matches get_coalesced_frame_data_impl()
 func (self *graphics_manager) get_coalesced_frame_data_impl(img *graphics_image, f *graphics_frame, count uint) coalesced_frame_data {
-	if count > 32 {
+	if count >= max_frame_chain_length {
 		return coalesced_frame_data{} // prevent infinite recursion
 	}
 	frame_data, found := self.read_from_cache(image_and_frame{img.internal_id, f.id})
@@ -257,7 +260,7 @@ func (self *graphics_manager) update_current_frame(img *graphics_image, data *co
 		if f == nil {
 			return
 		}
-		if cfd := self.get_coalesced_frame_data(img, f); cfd.buf == nil {
+		if !self.has_frame_data(img, f) {
 			return
 		}
 	}
@@ -293,7 +296,7 @@ func (img *graphics_image) frame_chain_is_transient(frame *graphics_frame) bool 
 		if frame.base_frame_id == 0 {
 			break
 		}
-		if num++; num > 32 {
+		if num++; num >= max_frame_chain_length {
 			break
 		}
 		frame = img.frame_for_id(frame.base_frame_id)
@@ -347,6 +350,11 @@ func (self *graphics_manager) handle_animation_frame_load_command(g *GraphicsCom
 	if ld.data_sz < bytes_per_pixel*uint64(ld.width)*uint64(ld.height) {
 		return self.abort_load("ENODATA", "Insufficient image data %d < %d", ld.data_sz, bytes_per_pixel*uint64(g.Data_width)*uint64(g.Data_height))
 	}
+	// the size of a PNG image comes from its data, which must not be told to the client when it was read from a file
+	if data_fmt == graphics_format_png && hides_data_errors(g) && (ld.width > img.width || ld.height > img.height) {
+		self.policy.log_error("PNG frame of size %dx%d is larger than the image: %dx%d", ld.width, ld.height, img.width, img.height)
+		return self.abort_load(image_file_error_code, "%s", image_file_error_msg)
+	}
 	if ld.width > img.width {
 		return self.abort_load("EINVAL", "Frame width %d larger than image width: %d", ld.width, img.width)
 	}
@@ -384,6 +392,8 @@ func (self *graphics_manager) handle_animation_frame_load_command(g *GraphicsCom
 			if other_frame.base_frame_id != 0 && img.reference_chain_too_large(other_frame) {
 				// since there is a long reference chain to render this frame, make
 				// it a fully coalesced key frame, for performance
+				// more frames can be added over the same ones
+				self.keep_decoded(img, other_frame)
 				cfd := self.get_coalesced_frame_data(img, other_frame)
 				if cfd.buf == nil {
 					return self.abort_load("EINVAL", "Failed to get data from frame referenced by frame: %d", frame_number)
@@ -455,6 +465,8 @@ func (self *graphics_manager) promote_dependents_to_keyframes(img *graphics_imag
 		if f.base_frame_id != base_id {
 			continue
 		}
+		// every dependent frame needs the pixels of the one it is drawn over
+		self.keep_decoded(img, img.frame_for_id(base_id))
 		cfd := self.get_coalesced_frame_data(img, f)
 		if cfd.buf == nil {
 			return false
@@ -657,6 +669,8 @@ func (self *graphics_manager) handle_compose_command(g *GraphicsCommand, img *gr
 			return
 		}
 	}
+	// programs compose from the same frame many times
+	self.keep_decoded(img, src_frame)
 	src_data := self.get_coalesced_frame_data(img, src_frame)
 	if src_data.buf == nil {
 		self.fail("EINVAL", "Failed to get data for src frame: %d", g.frame_number()-1)

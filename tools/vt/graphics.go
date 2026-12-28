@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 )
 
 // The graphics manager, a port of kitty/graphics.c without the parts that
@@ -136,13 +137,18 @@ type graphics_load_data struct {
 	// known to have no other users, unlike the data that comes from ImageFilePolicy.ReadData.
 	own_buf []byte
 	// The data of the image once it has been processed, which is the start of buf
-	data                                                        []byte
+	data []byte
+	// What data was decoded from, when it was, see cached_image_data
+	original                                                    []byte
+	encoding                                                    image_encoding
 	data_sz                                                     uint64
 	is_4byte_aligned, is_opaque, loading_completed_successfully bool
 	indexed_px_sz                                               uint8
 	width, height                                               uint32
 	start_command                                               GraphicsCommand
 	loading_for                                                 image_and_frame
+	// The id of a query, to reply to it when its last chunk arrives
+	query_id uint32
 }
 
 // The images of a screen and their placements, matches GraphicsManager in graphics.h
@@ -159,8 +165,10 @@ type graphics_manager struct {
 	// delete_image_at() change it, and only new_image() and delete_image_at() change images.
 	images_by_client_id map[uint32]*graphics_image
 	// The data of the frames of the images, in place of the disk cache of kitty
-	cache      map[image_and_frame]cached_image_data
-	cache_size uint64
+	cache map[image_and_frame]cached_image_data
+	// When the data of the frames that could be compressed was added, see graphics_compress.go
+	uncompressed map[image_and_frame]time.Time
+	cache_size   uint64
 	// The code and message of the error of the command being handled, empty if there is none
 	command_response string
 	// Counts the use of images
@@ -179,7 +187,7 @@ type graphics_manager struct {
 
 // A graphics manager that asks policy which files it may read
 func new_graphics_manager(policy *ImageFilePolicy) *graphics_manager {
-	return &graphics_manager{storage_limit: default_storage_limit, cache: make(map[image_and_frame]cached_image_data), images_by_client_id: make(map[uint32]*graphics_image), policy: policy}
+	return &graphics_manager{storage_limit: default_storage_limit, cache: make(map[image_and_frame]cached_image_data), uncompressed: make(map[image_and_frame]time.Time), images_by_client_id: make(map[uint32]*graphics_image), policy: policy}
 }
 
 // The images the manager has
@@ -201,39 +209,6 @@ func (self *graphics_manager) next_id(counter *uint64) uint64 {
 func (self *graphics_manager) tick() uint64 {
 	self.clock++
 	return self.clock
-}
-
-type cached_image_data struct {
-	data []byte
-	// Whether nothing else has a reference to data, so that its memory can be used for another image when it is removed
-	is_reusable bool
-}
-
-// Take ownership of data and store it for the frame x, replacing what was stored. Matches add_to_cache()
-func (self *graphics_manager) add_to_cache(x image_and_frame, data cached_image_data) {
-	self.remove_from_cache(x)
-	self.cache[x] = data
-	self.cache_size += uint64(len(data.data))
-}
-
-// Matches remove_from_cache()
-func (self *graphics_manager) remove_from_cache(x image_and_frame) {
-	if d, found := self.cache[x]; found {
-		self.cache_size -= uint64(len(d.data))
-		delete(self.cache, x)
-		if d.is_reusable {
-			release_image_buffer(d.data)
-		}
-	}
-}
-
-// A copy of the data stored for the frame x, which the caller can change. Matches read_from_cache()
-func (self *graphics_manager) read_from_cache(x image_and_frame) ([]byte, bool) {
-	d, found := self.cache[x]
-	if !found {
-		return nil, false
-	}
-	return slices.Clone(d.data), true
 }
 
 // The image with the internal id, or nil. Matches img_by_internal_id()
@@ -552,6 +527,7 @@ func supported_keys_for_query(g *GraphicsCommand) string {
 		if g.Usage_hints != 0 && g.Usage_hints&^graphics_usage_hint_transient == 0 {
 			b.printf(",N=%d", g.Usage_hints)
 		}
+		b.one('F', g.From_file)
 		if action == 'f' {
 			b.uint('x', g.X_offset)
 			b.uint('y', g.Y_offset)

@@ -81,9 +81,32 @@ func TestHintMarking(t *testing.T) {
 	r("(https://a.com/f(x(1))(2)/y) z", "https://a.com/f(x(1))(2)/y")
 	r("(https://a.com/a_(b)c) d", "https://a.com/a_(b)c")
 	r("[https://a.com/x]", "https://a.com/x")
+	for _, x := range []string{
+		"http://[::1]", "http://[::1]:80/x", "http://u:p@[2001:db8::1]/x", "http://[fe80::1%25eth0]/", "http://[::ffff:1.2.3.4]",
+	} {
+		r(x, x)
+		r("["+x+"]", x)
+		r("("+x+").", x)
+		r("link:"+x+"[txt]", x)
+	}
+	r("http://a.com[1]", "http://a.com")
+	r("http://a.com/x@[::1]", "http://a.com/x@")
+	r("http://[::1]/a[0]", "http://[::1]/a")
+	r("http://[...] x")
+	opts.UrlExcludedCharacters = "["
+	r("http://[::1]/x")
+	opts.UrlExcludedCharacters = ""
 	r(`"`+u+`" (x)`, u)
+	r("<li>"+u+"x</li>", u+"x")
+	r("see `"+u+"x`, ok", u+"x")
+	r(`url=`+u+`x"next`, u+"x")
+	r("url="+u+"x>next", u+"x")
+	r(u+"x\U0010fffe", u+"x")
+	r(u+"x\U0010ffff", u+"x")
 	r("(https://a.com/f(x) and later)", "https://a.com/f(x)")
 	r("(https://a.com/x and more)", "https://a.com/x")
+	r("(https://a.com/x.) y", "https://a.com/x")
+	r("(https://a.com/f(x)?).", "https://a.com/f(x)")
 	opts.UrlPrefixes = "git+ssh,ssh,web.demo"
 	r("git+ssh://example.org", "git+ssh://example.org")
 	r("web.demo://example.org", "web.demo://example.org")
@@ -198,6 +221,8 @@ func TestHintMarking(t *testing.T) {
 	// the bidi controls kitty writes around the text of a paragraph are not part of it
 	r("\x1b[m\x1b[8h\x1b[?2501h\x1b[2 kone two\x1b[8l\x1b[?2501l\x1b[0 k\n\x1b[mx", `one`, `two`, `x`)
 	r("fōtiz час a\u0310b ", `fōtiz`, `час`, "a\u0310b")
+	r("one caf\ufffd two", `one`, `caf`, `two`)
+	r("one caf\xff two", `one`, `caf`, `two`)
 
 	reset()
 	tdir := t.TempDir()
