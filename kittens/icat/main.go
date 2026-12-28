@@ -55,6 +55,12 @@ const (
 
 var transfer_by_file, transfer_by_memory transfer_mode
 
+// Whether the terminal supports zstd compression of image data
+var use_zstd bool
+
+// Whether to use t=F, as the terminal supports it or the user asked for it
+var use_verified_files bool
+
 var files_channel chan input_arg
 var output_channel chan *image_data
 var num_of_items int
@@ -283,7 +289,7 @@ func main(cmd *cli.Command, o *Options, args []string) (rc int, err error) {
 	}
 
 	if passthrough_mode == no_passthrough && (opts.TransferMode == "detect" || opts.DetectSupport) {
-		memory, files, direct, err := DetectSupport(time.Duration(opts.DetectionTimeout * float64(time.Second)))
+		memory, files, verified_files, direct, zstd, err := DetectSupport(time.Duration(opts.DetectionTimeout * float64(time.Second)))
 		if err != nil {
 			return 1, err
 		}
@@ -296,11 +302,16 @@ func main(cmd *cli.Command, o *Options, args []string) (rc int, err error) {
 		} else {
 			transfer_by_memory = unsupported
 		}
+		use_verified_files = verified_files
+		use_zstd = zstd
 		if files {
 			transfer_by_file = supported
 		} else {
 			transfer_by_file = unsupported
 		}
+	}
+	if opts.TransferMode == "verified-file" {
+		use_verified_files = true
 	}
 	if passthrough_mode != no_passthrough {
 		// tmux doesn't allow responses from the terminal so we can't detect if memory or file based transferring is supported

@@ -441,12 +441,21 @@ Value of `t`          Meaning
 ==================    ============
 ``d``                 Direct (the data is transmitted within the escape code itself)
 ``f``                 A simple file (regular files only, not named pipes, device files, etc.)
+``F``                 A *verified file*, like ``f`` but the payload also has the metadata of the file, see
+                      :ref:`graphics_verified_files`.
 ``t``                 A temporary file, the terminal emulator will delete the file after reading the pixel data. For security reasons
-                      the terminal emulator should only delete the file if it
-                      is in a known temporary directory, such as :file:`/tmp`,
-                      :file:`/dev/shm`, :file:`TMPDIR env var if present` and any platform
-                      specific temporary directories and the file has the
-                      string :code:`tty-graphics-protocol` in its full file path.
+                      the terminal emulator **must** refuse to read the file,
+                      without opening it, unless it is in a known temporary
+                      directory, such as :file:`/tmp`, :file:`/dev/shm`,
+                      :file:`TMPDIR env var if present` and any platform
+                      specific temporary directories, and has the string
+                      :code:`tty-graphics-protocol` in its full file path. Both
+                      conditions apply to the path after resolving symlinks, and
+                      must hold for the file that is actually read, even if the
+                      path is changed while it is being opened, for example, by
+                      not following symlinks when opening the resolved path.
+                      Similarly, deleting it must not be able to delete a file
+                      outside these directories.
 ``s``                 A *shared memory object*, which on POSIX systems is a
                       `POSIX shared memory object <https://pubs.opengroup.org/onlinepubs/9699919799/functions/shm_open.html>`_
                       and on Windows is a
@@ -504,12 +513,69 @@ The key is needed only in the first chunk. To find out whether a terminal
 supports it, send a :ref:`feature query <graphics_query_features>` with
 ``e=t,F=1``.
 
+.. _graphics_verified_files:
+
+Verified files
+^^^^^^^^^^^^^^^^
+
+.. versionadded:: 1.0.0
+   The ``t=F`` transmission medium
+
+With ``t=f``, whether loading succeeds tells a program that the file exists and
+is at least as large as the image, even for files the program cannot access
+itself, for example because it runs on another computer or in a sandbox. With
+``t=F`` the program has to prove that it can already find out the metadata of
+the file, by sending it. The payload is the :rfc:`base64 <4648>` encoding of::
+
+    size:mtime:ctime:file_id:path
+
+``path`` comes last and can contain colons. The other fields are those of the
+file that ``path`` refers to, after following symlinks. They are integers in
+decimal, without leading zeros, a leading ``+``, or any other characters.
+The times are in nanoseconds since the Unix epoch and can be negative.
+
+===========  ===================================  ================================================
+Field        POSIX (:code:`stat()`)               Windows (:code:`GetFileInformationByHandleEx()`)
+===========  ===================================  ================================================
+``size``     ``st_size``                          ``EndOfFile`` from ``FileStandardInfo``
+``mtime``    ``st_mtim``                          ``LastWriteTime`` from ``FileBasicInfo``
+``ctime``    ``st_ctim``                          ``ChangeTime`` from ``FileBasicInfo``
+``file_id``  ``st_ino``                           ``FileId`` from ``FileIdInfo``, as an unsigned little-endian 128-bit integer
+===========  ===================================  ================================================
+
+On Windows, the times are converted from ``FILETIME`` as
+``(filetime - 116444736000000000) * 100``. Note that the Windows ``ChangeTime``
+is *not* the creation time, which some libraries report as ``ctime`` on Windows.
+
+For example, in a POSIX shell with GNU coreutils, for a file modified and
+changed after 1970::
+
+    payload=$(printf '%s:%s' "$(stat -L -c '%s:%.9Y:%.9Z:%i' -- "$path" | tr -d .)" "$path" | base64 | tr -d '\n')
+    printf '\033_Ga=T,f=100,t=F;%s\033\\' "$payload"
+
+The terminal emulator **must** compare all four fields exactly, with no rounding
+or tolerance, both before opening the file, so that a program that does not know
+them cannot cause it to be opened, and with those of the file it has opened,
+before reading any of its data. It **must** also refuse to read the file if its own value of ``ctime`` or
+``file_id`` is zero, meaning that they are not available. Any mismatch is
+reported with the same error as any other failure to read the file, see below.
+
+A program that cannot get one of these fields, or whose request fails, for
+example because the file changed in between or because it sees different
+metadata than the terminal does, such as on some network and virtual file
+systems, should send the data with ``t=d`` instead. To find out whether a
+terminal supports this medium, send a :ref:`query <querying>` that uses it.
+
+Terminal emulators may refuse to read files with ``t=f``, and programs should
+use ``t=F`` in preference to it.
+
+
 Local client
 ^^^^^^^^^^^^^^
 
 First let us consider the local client techniques (files and shared memory). Some examples::
 
-    <ESC>_Gf=100,t=f;<encoded /path/to/file.png><ESC>\
+    <ESC>_Gf=100,t=F;<encoded size:mtime:ctime:file_id:/path/to/file.png><ESC>\
 
 Here we tell the terminal emulator to read PNG data from the specified file of
 the specified size::
@@ -1050,6 +1116,69 @@ Some examples::
     <ESC>_Ga=d,d=p,x=3,y=4<ESC>\  # delete all placements that intersect the cell at (3, 4), without freeing data
 
 
+.. _graphics_screen_buffer:
+
+Changing the images of the other screen
+-------------------------------------------
+
+.. versionadded:: 1.0.0
+   The ``b`` key
+
+The main and alternate screens have separate images, and commands act on those
+of the screen in use. The ``b`` key makes a command act on the images of the
+main screen, with ``b=1``, or of the alternate screen, with ``b=2``, without
+switching screens. ``b=0``, the default, is the screen in use. It can only be
+used to change an existing image, with the actions ``a=f``, to
+:ref:`transfer animation frame data <animation_protocol>`, ``a=a``, to control
+animation, and ``a=u``, to :ref:`remove its id <graphics_remove_id>`. None of
+these use the cursor. For example, to replace the data of the image with id=31
+of the main screen::
+
+    <ESC>_Ga=f,b=1,i=31,r=1,X=1,s=100,v=30,m=1;<encoded data first chunk><ESC>\
+    <ESC>_Ga=f,b=1,m=0;<encoded data last chunk><ESC>\
+
+When the data is sent in chunks, every chunk must have the ``b`` key, as well as
+``a=f``. Using it with any other action, or with a value other than these, is an
+``EINVAL`` error. Before using it, find out whether the terminal supports it,
+with a :ref:`feature query <graphics_query_features>` such as ``e=f,b=1``, as a
+terminal that does not know the key might ignore only the key, and change the
+images of the screen in use.
+
+
+.. _graphics_remove_id:
+
+Removing image ids
+-------------------------------------------
+
+.. versionadded:: 1.0.0
+   The ``a=u`` action
+
+The id and number of an image can be removed, with the ``a=u`` action::
+
+    <ESC>_Ga=u,i=31<ESC>\    # the image with id=31
+    <ESC>_Ga=u,I=13<ESC>\    # the newest image with number=13
+
+The image is then the same as one that was transmitted without an id or number.
+Its placements, including those relative to them or that they are relative to,
+and its animation, if any, are not changed, but its placements no longer have
+placement ids. No command can refer to it, and its id can be used for another
+image. Without placements it could never be displayed again, so an image that
+has none is deleted, along with its data. If data for the image is being
+transmitted in chunks, the transmission is aborted, as with the delete commands.
+
+The reply, unless suppressed with the ``q`` key, is ``OK``, with the id the
+image had, and the number if it was specified. If there is no such image, the
+terminal replies with an ``ENOENT`` error. Since :ref:`Unicode placeholders
+<graphics_unicode_placeholders>` refer to images by their ids, the id of an image
+that has a virtual placement cannot be removed, the terminal replies with an
+``EINVAL`` error and nothing is changed.
+
+This is useful for a program that needs an id only while it is setting up an
+image, for example, a multiplexer recreating an image that has no id in another
+terminal. To find out whether a terminal supports it, send a :ref:`feature query
+<graphics_query_features>` with ``e=u``.
+
+
 Suppressing responses from the terminal
 -------------------------------------------
 
@@ -1365,22 +1494,27 @@ Key      Value                 Default    Description
 =======  ====================  =========  =================
 ``a``    Single character.     ``t``      The overall action this graphics command is performing.
          ``(a, c, d, f,                   ``t`` - transmit data, ``T`` - transmit data and display image,
-         p, q, r, t, T)``                 ``q`` - query terminal, ``p`` - put (display) previous transmitted image,
+         p, q, r, t, T, u)``              ``q`` - query terminal, ``p`` - put (display) previous transmitted image,
                                           ``d`` - delete image, ``f`` - transmit data for animation frames,
                                           ``a`` - control animation, ``c`` - compose animation frames,
-                                          ``r`` - read image data
+                                          ``r`` - read image data,
+                                          ``u`` - :ref:`remove the id of an image <graphics_remove_id>`
 
 ``q``    ``0, 1, 2``           ``0``      Suppress responses from the terminal to this graphics command.
 
+``b``    ``0, 1, 2``           ``0``      The screen whose images the command acts on, see
+                                          :ref:`graphics_screen_buffer`. ``0`` is the screen in use,
+                                          ``1`` the main screen and ``2`` the alternate screen.
+
 ``e``    Single character.     ``null``   When set in a query, report the supported keys from the query, interpreted
          ``(a, c, d, f,                   as for the specified action, in the response, see
-         p, q, r, t, T)``                 :ref:`graphics_query_features`.
+         p, q, r, t, T, u)``              :ref:`graphics_query_features`.
 
 **Keys for image transmission**
 -----------------------------------------------------------
 ``f``    Positive integer.     ``32``     The format in which the image data is sent ``(8, 16, 24, 32, 100)``.
 ``t``    Single character.     ``d``      The transmission medium used.
-         ``(d, f, t, s)``.
+         ``(d, f, F, t, s)``.
 ``s``    Positive integer.     ``0``      The width of the image being sent.
 ``v``    Positive integer.     ``0``      The height of the image being sent.
 ``S``    Positive integer.     ``0``      The size of data to read from a file.

@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"math"
 	"slices"
+	"strings"
 )
 
 // Placements of images, deleting them, scrolling them and handling commands. Matches the sections Displaying images,
@@ -754,6 +755,13 @@ func (self *graphics_manager) handle_command(g *GraphicsCommand, payload []byte,
 		// handler rather than the add handler
 		action = 'f'
 	}
+	// b= chooses the screen whose images the command acts on, see
+	// HandleGraphicsCommand(). Only commands that change existing images,
+	// without using the cursor, can use it.
+	if g.Screen_buffer != 0 && !(action == 'q' && g.Report_supported != 0) && (g.Screen_buffer > 2 || !strings.ContainsRune("fau", rune(action))) {
+		self.fail("EINVAL", "The b key must be 1 or 2 and can only be used with the f, a and u actions")
+		return self.finish_command_response(g, false), false
+	}
 	switch action {
 	case 0, 't', 'T', 'q':
 		iid := g.Id
@@ -824,7 +832,8 @@ func (self *graphics_manager) handle_command(g *GraphicsCommand, payload []byte,
 		}
 		var img *graphics_image
 		switch {
-		case self.currently_loading.loading_for.image_id != 0:
+		// only the chunks that continue a transmission need not name the image
+		case g.Id == 0 && g.Image_number == 0:
 			img = self.img_by_internal_id(self.currently_loading.loading_for.image_id)
 		case g.Id != 0:
 			img = self.img_by_client_id(g.Id)
@@ -891,10 +900,58 @@ func (self *graphics_manager) handle_command(g *GraphicsCommand, payload []byte,
 		ret = self.finish_command_response(g, true)
 	case 'r':
 		ret = self.handle_read_command(g, payload)
+	case 'u':
+		if g.Id == 0 && g.Image_number == 0 {
+			self.report_error("Remove image id command without image id or number")
+			return "", false
+		}
+		var img *graphics_image
+		if g.Id != 0 {
+			img = self.img_by_client_id(g.Id)
+		} else {
+			img = self.img_by_client_number(g.Image_number)
+		}
+		rg := *g
+		if img == nil {
+			self.fail("ENOENT", "No image with id: %d and number: %d", g.Id, g.Image_number)
+		} else {
+			rg.Id = img.client_id // the reply has the id the image had
+			self.handle_remove_id_command(img)
+		}
+		ret = self.finish_command_response(&rg, true)
 	default:
 		self.report_error("Unknown graphics command action: %c", action)
 	}
 	return ret, self.is_dirty
+}
+
+// The a=u command. The image becomes one that was transmitted without an id or
+// number: no command can refer to it, and it is freed once it has no
+// placements. Matches handle_remove_id_command()
+func (self *graphics_manager) handle_remove_id_command(img *graphics_image) {
+	// Unicode placeholders find their images by id
+	if slices.ContainsFunc(img.refs, func(ref *image_ref) bool { return ref.is_virtual_ref }) {
+		self.fail("EINVAL", "Cannot remove the id of an image that has virtual placements")
+		return
+	}
+	// the rest of an upload cannot refer to the image
+	if self.currently_loading.loading_for.image_id == img.internal_id {
+		self.free_load_data()
+	}
+	// those of virtual placements that are gone, which are no longer rendered
+	num := len(img.refs)
+	img.refs = slices.DeleteFunc(img.refs, (*image_ref).is_cell_image)
+	self.is_dirty = self.is_dirty || len(img.refs) != num
+	if len(img.refs) == 0 {
+		self.remove_image(img)
+		self.is_dirty = true
+		return
+	}
+	for _, ref := range img.refs {
+		ref.client_id = 0 // images without an id have no placement ids
+	}
+	delete(self.images_by_client_id, img.client_id)
+	img.client_id, img.client_number = 0, 0
 }
 
 // Remove the placements made with Unicode placeholders. Matches grman_remove_all_cell_images()

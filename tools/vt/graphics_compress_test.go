@@ -154,6 +154,32 @@ func TestStaleImageCompression(t *testing.T) {
 	}
 }
 
+// Deleting a frame decodes the frames it is drawn over, which are compressed again
+func TestCompressionAfterFrameDeletion(t *testing.T) {
+	const sz = compress_test_size
+	st := new_compress_test(t)
+	st.transmit("a=t,i=1", gradient_pixels(sz, sz, 4, 1))
+	// parts of the image, as larger ones make a chain long enough that its pixels are kept
+	for i := 2; i <= 3; i++ {
+		st.p.Parse(graphics_command_with_data(fmt.Sprintf("a=f,i=1,c=%d,s=%d,v=%d,q=2", i-1, sz/2, sz/2), gradient_pixels(sz/2, sz/2, 4, byte(i*7))))
+	}
+	check_all_compressed := func(num_frames int) {
+		t.Helper()
+		st.compress_all()
+		if len(st.s.grman.cache) != num_frames {
+			t.Fatalf("Unexpected number of frames: %d", len(st.s.grman.cache))
+		}
+		for k, d := range st.s.grman.cache {
+			if d.encoding == image_raw {
+				t.Fatalf("The frame %d was not compressed", k.frame_id)
+			}
+		}
+	}
+	check_all_compressed(3)
+	st.p.Parse([]byte("\x1b_Ga=d,d=f,i=1,r=2,q=2\x1b\\"))
+	check_all_compressed(2)
+}
+
 // Jobs run while the screen is in use
 //
 //kitty:race
@@ -171,5 +197,56 @@ func TestImageCompressionWhileScreenIsUsed(t *testing.T) {
 		go func() { result <- job.Compress() }()
 		st.transmit(fmt.Sprintf("a=t,i=%d", 1+i%2), gradient_pixels(sz, sz, 4, byte(i)))
 		st.s.StoreCompressedImage(<-result)
+	}
+}
+
+// Data sent with o=z is compressed again with zstd, unless that does not make it smaller
+func TestRecompressionOfZlibImages(t *testing.T) {
+	const sz = compress_test_size
+	rgba := gradient_pixels(sz, sz, 4, 1)
+	// random bytes with few values, which zlib compresses better than zstd does
+	few_values := make([]byte, sz*sz*3)
+	x := uint32(1)
+	random := func() byte {
+		x ^= x << 13
+		x ^= x >> 17
+		x ^= x << 5
+		return byte(x)
+	}
+	for i := range few_values {
+		few_values[i] = random() & 3
+	}
+	// noise, so that zlib does not make it too small to be compressed again
+	for i := range rgba {
+		if i%4 != 3 {
+			rgba[i] += random() & 3
+		}
+	}
+	st := new_compress_test(t)
+	compressed := map[uint32][]byte{1: zlib_compressed(t, rgba), 2: zlib_compressed(t, few_values)}
+	for id, data := range compressed {
+		if len(data) < min_size_to_compress_in_background {
+			t.Fatalf("The data of image %d is too small to be compressed: %d", id, len(data))
+		}
+	}
+	st.transmit("a=t,i=1,o=z", compressed[1])
+	st.transmit("a=t,i=2,f=24,o=z", compressed[2])
+	if n := st.compress_all(); n != 2 || st.s.HasImagesToCompress() {
+		t.Fatalf("Unexpected number of jobs: %d", n)
+	}
+	if d := st.stored(1); d.encoding != image_zstd_planar || len(d.data) >= len(compressed[1]) || d.size != uint64(len(rgba)) {
+		t.Fatalf("Not compressed again: %d %d >= %d", d.encoding, len(d.data), len(compressed[1]))
+	}
+	if d := st.stored(2); d.encoding != image_zlib || !bytes.Equal(d.data, compressed[2]) {
+		t.Fatalf("The zlib data was replaced: %d", d.encoding)
+	}
+	for id, want := range map[uint32][]byte{1: rgba, 2: few_values} {
+		if !bytes.Equal(st.pixels(id), want) {
+			t.Fatalf("The pixels of image %d changed", id)
+		}
+	}
+	if !check_state_round_trip(t, "compressed again in the background", 20, 6, 10, string(graphics_command_with_data(
+		fmt.Sprintf("a=T,i=1,C=1,q=2,o=z,s=%d,v=%d", sz, sz), compressed[1]))) {
+		t.Fatal("not checked")
 	}
 }

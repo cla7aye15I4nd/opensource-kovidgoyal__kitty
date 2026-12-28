@@ -935,7 +935,7 @@ enum FORMATS { INDEXED = 8, INDEXED_ALPHA = 16, RGB = 24, RGBA = 32, PNG = 100 }
 
 static bool
 is_file_transmission(const unsigned char transmission_type) {
-    return transmission_type == 'f' || transmission_type == 't' || transmission_type == 's';
+    return transmission_type == 'f' || transmission_type == 'F' || transmission_type == 't' || transmission_type == 's';
 }
 
 // Whether errors that depend on the data must be reported with the generic image
@@ -968,6 +968,34 @@ is_ok_to_read_image_fd(const char *path, int fd) {
         return false;
     }
     return ret == Py_True;
+}
+
+// Temporary files are removed after reading, so unlike other files only those
+// that can be removed are read. This is part of the protocol and not a policy of
+// the application. Checking the path and opening is one operation, as the path
+// could be changed in between. Returns a file descriptor or -1.
+static int
+open_temp_image_file(const char *path) {
+    RAII_PyObject(utils, PyImport_ImportModule("kitty.utils"));
+    if (utils) {
+        RAII_PyObject(ret, PyObject_CallMethod(utils, "open_temp_image_file", "s", path));
+        if (ret) {
+            const long fd = PyLong_AsLong(ret);
+            if (!PyErr_Occurred()) return (int)fd;
+        }
+    }
+    PyErr_Print();
+    return -1;
+}
+
+static void
+delete_temp_image_file(const char *path) {
+    RAII_PyObject(utils, PyImport_ImportModule("kitty.utils"));
+    if (utils) {
+        RAII_PyObject(ret, PyObject_CallMethod(utils, "delete_temp_image_file", "s", path));
+        if (ret) return;
+    }
+    PyErr_Print();
 }
 
 // Open the POSIX shared memory object name for reading. Where shared memory
@@ -1016,14 +1044,58 @@ open_shm_for_reading(const char *name) {
 #endif
 }
 
+// The size of the metadata, size:mtime:ctime:file_id: at the start of the payload
+// of t=F, after which comes the path. Zero if the payload does not have it.
+static size_t
+file_metadata_size(const char *payload) {
+    const char *p = payload;
+    for (unsigned i = 0; i < 4; i++, p++) {
+        if (!(p = strchr(p, ':'))) return 0;
+    }
+    return p - payload;
+}
+
+static bool
+timespec_to_ns(const struct timespec t, long long *ans) {
+    return !__builtin_mul_overflow((long long)t.tv_sec, 1000000000ll, ans) && !__builtin_add_overflow(*ans, (long long)t.tv_nsec, ans);
+}
+
+// Whether the metadata sent by the program is that of the file. It has to match
+// exactly, so it is compared as text.
+static bool
+file_metadata_matches(const struct stat *s, const char *metadata, size_t metadata_sz) {
+    if (!S_ISREG(s->st_mode)) return false;
+#ifdef __APPLE__
+    const struct timespec mtime = s->st_mtimespec, ctime_ = s->st_ctimespec;
+#else
+    const struct timespec mtime = s->st_mtim, ctime_ = s->st_ctim;
+#endif
+    long long mtime_ns, ctime_ns;
+    if (!timespec_to_ns(mtime, &mtime_ns) || !timespec_to_ns(ctime_, &ctime_ns)) return false;
+    // Zero means not available, such values are too easy to guess
+    if (!ctime_ns || !s->st_ino) return false;
+    char expected[128];
+    const int n =
+        snprintf(expected, sizeof(expected), "%llu:%lld:%lld:%llu:", (unsigned long long)s->st_size, mtime_ns, ctime_ns, (unsigned long long)s->st_ino);
+    return n > 0 && (size_t)n == metadata_sz && memcmp(expected, metadata, metadata_sz) == 0;
+}
+
 // Read image data from a file or a POSIX shared memory object. The fd is
 // closed on all code paths, not just the successful one, otherwise a client
 // can exhaust the process wide file descriptor limit, taking down the entire
 // kitty process with it, simply by asking for files it is not allowed to read.
 static bool
 load_image_data_from_file(
-    GraphicsManager *self, const GraphicsCommand *g, const unsigned char transmission_type, const char *fname, const size_t max_to_read, bool *was_opened) {
+    GraphicsManager *self,
+    const GraphicsCommand *g,
+    const unsigned char transmission_type,
+    const char *fname,
+    const char *metadata,
+    const size_t metadata_sz,
+    const size_t max_to_read,
+    bool *was_opened) {
     const bool is_shm = transmission_type == 's';
+    struct stat s;
     int fd;
     *was_opened = false;
     if (is_shm) {
@@ -1039,7 +1111,14 @@ load_image_data_from_file(
             FAIL_IMAGE_FILE("Refusing to read image file: %s as permission was denied", fname);
             return false;
         }
-        fd = safe_open(fname, O_CLOEXEC | O_RDONLY | O_NONBLOCK, 0); // O_NONBLOCK so that opening a FIFO pipe does not block
+        // The metadata is also checked before opening, so that without it files
+        // are not opened and the time taken does not depend much on whether they exist
+        if (transmission_type == 'F' && (stat(fname, &s) != 0 || !file_metadata_matches(&s, metadata, metadata_sz))) {
+            FAIL_IMAGE_FILE("Refusing to read image file: %s as its metadata does not match", fname);
+            return false;
+        }
+        if (transmission_type == 't') fd = open_temp_image_file(fname);
+        else fd = safe_open(fname, O_CLOEXEC | O_RDONLY | O_NONBLOCK, 0); // O_NONBLOCK so that opening a FIFO pipe does not block
     }
     if (fd == -1) {
         FAIL_IMAGE_FILE("Failed to open file for graphics transmission: %s with error: [%d] %s", fname, errno, strerror(errno));
@@ -1051,6 +1130,9 @@ load_image_data_from_file(
     // pointed at a different file in between the check above and the open().
     if (!is_shm && !is_ok_to_read_image_fd(fname, fd)) {
         FAIL_IMAGE_FILE("Refusing to read image file: %s as permission was denied", fname);
+        ok = false;
+    } else if (transmission_type == 'F' && (fstat(fd, &s) != 0 || !file_metadata_matches(&s, metadata, metadata_sz))) {
+        FAIL_IMAGE_FILE("Refusing to read image file: %s as its metadata does not match", fname);
         ok = false;
     } else ok = read_img_file(self, fd, g->data_sz, g->data_offset, max_to_read, is_shm);
     safe_close(fd, __FILE__, __LINE__);
@@ -1089,6 +1171,7 @@ load_image_data(
             }
             break;
         case 'f': // file
+        case 'F': // verified file
         case 't': // temporary file
         case 's': // POSIX shared memory
         {
@@ -1098,8 +1181,11 @@ load_image_data(
             // compressed) payload is needed, otherwise reading more than the
             // expected number of bytes is pointless.
             const size_t max_to_read = (g->compressed || data_fmt == PNG) ? MAX_DATA_SZ : load_data->data_sz;
-            bool was_opened = false;
-            const bool ok = load_image_data_from_file(self, g, transmission_type, fname, max_to_read, &was_opened);
+            bool was_opened = false, ok = false;
+            const size_t metadata_sz = transmission_type == 'F' ? file_metadata_size(fname) : 0;
+            if (transmission_type == 'F' && !metadata_sz) {
+                FAIL_IMAGE_FILE("Refusing to read image file as its metadata is missing: %s", fname);
+            } else ok = load_image_data_from_file(self, g, transmission_type, fname + metadata_sz, fname, metadata_sz, max_to_read, &was_opened);
             // Client created temporary files and shared memory objects that
             // were successfully opened are removed even when loading fails,
             // so that they are not left behind to accumulate.
@@ -1107,7 +1193,7 @@ load_image_data(
                 if (transmission_type == 't' && strstr(fname, "tty-graphics-protocol") != NULL) {
                     if (global_state.boss) {
                         call_boss(safe_delete_temp_file, "s", fname);
-                    } else unlink(fname);
+                    } else delete_temp_image_file(fname);
                 } else if (transmission_type == 's') shm_unlink(fname);
             }
             load_data->loading_completed_successfully = ok;
@@ -1385,7 +1471,7 @@ supported_keys_for_query(const GraphicsCommand *g) {
     size_t pos = 0;
     buf[0] = 0;
     const unsigned char action = g->report_supported;
-    if (!action || !strchr("tTqpdfacr", action)) return buf;
+    if (!action || !strchr("tTqpdfacru", action)) return buf;
 #define print(fmt, ...) \
     if (sizeof(buf) - 1 > pos) pos += snprintf(buf + pos, sizeof(buf) - pos, fmt, __VA_ARGS__)
 #define ECHO_FLAG(key, attr) \
@@ -1397,6 +1483,7 @@ supported_keys_for_query(const GraphicsCommand *g) {
 #define ECHO_ONE(key, attr) \
     if (g->attr == 1) print(",%c=%u", key, 1u)
     print(",e=%c", action);
+    if ((g->screen_buffer == 1 || g->screen_buffer == 2) && strchr("fau", action)) print(",b=%u", g->screen_buffer);
     switch (action) {
         case 't':
         case 'T':
@@ -2921,6 +3008,40 @@ cfd_free(CoalescedFrameData *p) {
     p->buf = NULL;
 }
 
+// The a=u command. The image becomes one that was transmitted without an id or
+// number: no command can refer to it, and it is freed once it has no placements.
+static void
+handle_remove_id_command(GraphicsManager *self, bool *is_dirty, Image *img) {
+    // Unicode placeholders find their images by id
+    iter_refs(img) if (i.data->val->is_virtual_ref) {
+        set_command_failed_response("EINVAL", "Cannot remove the id of an image that has virtual placements");
+        return;
+    }
+    // the rest of an upload cannot refer to the image
+    if (self->currently_loading.loading_for.image_id == img->internal_id) free_load_data(&self->currently_loading);
+    for (ref_map_itr ri = vt_first(&img->refs_by_internal_id); !vt_is_end(ri);) {
+        ImageRef *ref = ri.data->val;
+        // those of virtual placements that are gone, which are no longer rendered
+        if (is_cell_image(ref)) {
+            ri = vt_erase_itr(&img->refs_by_internal_id, ri);
+            free(ref);
+            set_layers_dirty(self);
+            *is_dirty = true;
+        } else {
+            ref->client_id = 0; // images without an id have no placement ids
+            ri = vt_next(ri);
+        }
+    }
+    if (!vt_size(&img->refs_by_internal_id)) {
+        remove_image(self, img);
+        *is_dirty = true;
+        return;
+    }
+    if (img->client_id) vt_erase(&self->images_by_client_id, img->client_id);
+    img->client_id = 0;
+    img->client_number = 0;
+}
+
 static void
 handle_compose_command(GraphicsManager *self, bool *is_dirty, const GraphicsCommand *g, Image *img) {
     if (img->indexed_px_sz) {
@@ -3843,6 +3964,13 @@ grman_handle_command(GraphicsManager *self, const GraphicsCommand *g, const uint
         // handler rather than the add handler
         action = 'f';
     }
+    // b= chooses the screen whose images the command acts on, see
+    // screen_handle_graphics_command(). Only commands that change existing
+    // images, without using the cursor, can use it.
+    if (g->screen_buffer && !(action == 'q' && g->report_supported) && (g->screen_buffer > 2 || !action || !strchr("fau", action))) {
+        set_command_failed_response("EINVAL", "The b key must be 1 or 2 and can only be used with the f, a and u actions");
+        return finish_command_response(g, false);
+    }
     switch (action) {
         case 0:
         case 't':
@@ -3895,7 +4023,8 @@ grman_handle_command(GraphicsManager *self, const GraphicsCommand *g, const uint
                 break;
             }
             Image *img;
-            if (self->currently_loading.loading_for.image_id) img = img_by_internal_id(self, self->currently_loading.loading_for.image_id);
+            // only the chunks that continue a transmission need not name the image
+            if (!g->id && !g->image_number) img = img_by_internal_id(self, self->currently_loading.loading_for.image_id);
             else img = g->id ? img_by_client_id(self, g->id) : img_by_client_number(self, g->image_number);
             if (!img) {
                 set_command_failed_response("ENOENT", "Animation command refers to non-existent image with id: %u and number: %u", g->id, g->image_number);
@@ -3950,6 +4079,21 @@ grman_handle_command(GraphicsManager *self, const GraphicsCommand *g, const uint
             }
             break;
         case 'r': ret = handle_read_command(self, g, payload); break;
+        case 'u': {
+            if (!g->id && !g->image_number) {
+                REPORT_ERROR("Remove image id command without image id or number");
+                break;
+            }
+            Image *uimg = g->id ? img_by_client_id(self, g->id) : img_by_client_number(self, g->image_number);
+            GraphicsCommand rg = *g;
+            if (!uimg) set_command_failed_response("ENOENT", "No image with id: %u and number: %u", g->id, g->image_number);
+            else {
+                rg.id = uimg->client_id; // the reply has the id the image had
+                handle_remove_id_command(self, is_dirty, uimg);
+            }
+            ret = finish_command_response(&rg, true);
+            break;
+        }
         default: REPORT_ERROR("Unknown graphics command action: %c", g->action); break;
     }
     return ret;

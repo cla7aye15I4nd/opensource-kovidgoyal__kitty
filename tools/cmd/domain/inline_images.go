@@ -147,7 +147,7 @@ func size_with_single_image(data []byte) int {
 
 func uses_file(keys string) bool {
 	for key := range strings.SplitSeq(keys, ",") {
-		if key == "t=f" || key == "t=t" || key == "t=s" {
+		if key == "t=f" || key == "t=F" || key == "t=t" || key == "t=s" {
 			return true
 		}
 	}
@@ -186,7 +186,7 @@ func (self *image_inliner) inline(ans []byte, keys string, payload []byte) []byt
 			}
 		case "m", "F":
 			continue
-		case "a", "q":
+		case "a", "b", "q":
 			for_all_chunks = append(for_all_chunks, key)
 		}
 		kept = append(kept, key)

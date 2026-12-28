@@ -9,8 +9,10 @@ import (
 	"fmt"
 	"image"
 	"image/png"
+	"math/rand/v2"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/kovidgoyal/kitty/tools/pixelzstd"
 )
@@ -340,5 +342,377 @@ func TestWriteStateFrames(t *testing.T) {
 	NewParser(s).Parse([]byte(cmd("a=t,i=1", 80, 80, 3, 1) + cmd("a=f,i=1,c=1", 1, 1, 3, 2)))
 	if state := s.WriteState(); !strings.Contains(state, "a=f,i=1,z=40,s=1,v=1,c=1,X=1,f=24,") {
 		t.Fatalf("The frame is not sent as it is stored: %q", state)
+	}
+}
+
+// Images whose ids were removed with a=u are restored, with temporary ids that
+// are removed again
+func TestWriteStateRemovedIds(t *testing.T) {
+	px := func(width, height int, seed byte) string {
+		return base64.StdEncoding.EncodeToString(gradient_pixels(width, height, 3, seed))
+	}
+	image := func(id, width int, keys string) string {
+		return fmt.Sprintf("\x1b_Ga=T,f=24,i=%d,s=%d,v=20,C=1,q=2%s;%s\x1b\\", id, width, keys, px(width, 20, byte(id)))
+	}
+	remove := func(id int) string { return fmt.Sprintf("\x1b_Ga=u,i=%d,q=2\x1b\\", id) }
+	several_placements := image(1, 10, ",p=3") + "\x1b[2;5H\x1b_Ga=p,i=1,p=4,z=2,C=1,q=2\x1b\\" + remove(1)
+	animated := image(2, 11, "") + fmt.Sprintf("\x1b_Ga=f,i=2,f=24,s=11,v=20,z=50,q=2;%s\x1b\\", px(11, 20, 9)) +
+		"\x1b_Ga=a,i=2,s=3,v=3,c=2,q=2\x1b\\" + remove(2)
+	// the parent has two placements, the child is relative to the second one
+	relative := image(3, 12, ",p=1") + "\x1b[3;1H\x1b_Ga=p,i=3,p=2,C=1,q=2\x1b\\" +
+		image(4, 13, ",P=3,Q=2,H=2,V=1") + remove(3) + remove(4)
+	single := image(5, 14, "") + remove(5)
+	for name, input := range map[string]string{
+		"several placements": several_placements,
+		"animation":          animated,
+		"relative":           relative,
+		"single placement":   single,
+		"alternate screen":   several_placements + "\x1b[?1049h" + animated,
+		"with named images":  image(4294967295, 10, "") + "\x1b[2;2H" + several_placements,
+		"scrolled off":       several_placements + strings.Repeat("\n", 20) + "text",
+	} {
+		if !check_state_round_trip(t, name, 20, 6, 10, input) {
+			t.Fatalf("%s: not checked", name)
+		}
+	}
+}
+
+// Large images are sent blank and filled after all the text, the visible ones first
+func TestWriteStateDeferringImages(t *testing.T) {
+	const width, height = 200, 100
+	pixels := func(seed uint64) []byte {
+		ans := make([]byte, width*height*4)
+		r := rand.New(rand.NewPCG(seed, seed))
+		for i := range ans {
+			ans[i] = byte(r.Uint32())
+		}
+		return ans
+	}
+	image := func(keys string, seed uint64) string {
+		return string(graphics_command_with_data(fmt.Sprintf("a=T,s=%d,v=%d,c=4,r=2,C=1,q=2%s", width, height, keys), pixels(seed)))
+	}
+	payload := func(seed uint64) string { return base64.StdEncoding.EncodeToString(pixels(seed))[:64] }
+	scrolled := image(",i=1", 1) + strings.Repeat("\n", 8)
+	visible := "\x1b[2;1H" + image("", 2) + "\x1b[5;1Hlast text"
+	alt := "\x1b[?1049h" + image(",i=3", 3) + "\x1b[1;3r\x1b[?6h\x1b[2;2H\x1b[31;4ha\x1b]8;;http://moose.com\x1b\\\x1b[>29;4:3:3:3:3 q"
+	// the child is made on a row that stays on the screen, but is shown in the history, next to its parent
+	relative := image(",i=1", 1) + "\x1b[6;10H" + image(",i=4,P=1,H=8,V=1", 4) + "\x1b[5;1H" + image(",i=2", 2) + "\x1b[6;1H\n\n\nlast text"
+	for name, c := range map[string]struct {
+		input string
+		// the images whose data is sent after everything else, in order
+		filled_order []uint64
+	}{
+		"main screen": {input: scrolled + visible, filled_order: []uint64{2, 1}},
+		// those of the screen in use first
+		"alternate screen": {input: scrolled + visible + alt, filled_order: []uint64{3, 2, 1}},
+		"unused alternate": {input: alt + "\x1b[?1049l\x1b[1;1H" + image(",i=5", 5) + "\x1b[6;1Hlast text", filled_order: []uint64{5, 3}},
+		"relative":         {input: relative, filled_order: []uint64{2, 4, 1}},
+	} {
+		if !check_state_round_trip(t, name, 20, 6, 10, c.input) {
+			t.Fatalf("%s: not checked", name)
+		}
+		s, err := NewScreen(20, 6, 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(s.Close)
+		s.CellWidth, s.CellHeight = 10, 20
+		NewParser(s).Parse([]byte(c.input))
+		state := s.WriteStateDeferringImages([]byte("\x1b]2;EXTRA\x1b\\"))
+		previous := strings.Index(state, "EXTRA")
+		if text := strings.LastIndex(state, "last text"); text < 0 || previous < text {
+			t.Fatalf("%s: the extra data is not after the text", name)
+		}
+		if strings.Contains(state, "\x1b[?2026h") {
+			t.Fatalf("%s: screens are switched to fill images", name)
+		}
+		for _, seed := range c.filled_order {
+			pos := strings.Index(state, payload(seed))
+			if pos < previous {
+				t.Fatalf("%s: the data of image %d is not in the expected place", name, seed)
+			}
+			previous = pos
+		}
+		b, err := NewScreen(20, 6, 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(b.Close)
+		b.CellWidth, b.CellHeight = 10, 20
+		parse_in_reads(NewParser(b), state)
+		if want, got := state_dump(s)+cells_dump(s), state_dump(b)+cells_dump(b); want != got {
+			t.Fatalf("%s: the state of the screen is not reproduced\nwant:\n%.3000s\ngot:\n%.3000s", name, want, got)
+		}
+	}
+}
+
+// The transmission of a frame of an image that was removed is not restored, as
+// that would send an error to the program
+func TestWriteStateFrameOfRemovedImage(t *testing.T) {
+	s, err := NewScreen(20, 6, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(s.Close)
+	NewParser(s).Parse([]byte("\x1b[?1049h\x1b_Ga=t,i=1,f=24,s=1,v=1,q=2;AAAA\x1b\\\x1b_Ga=f,i=1,f=24,s=2,v=2,m=1;AAAA\x1b\\\x1bc"))
+	if state := s.WriteState(); strings.Contains(state, "a=f") {
+		t.Fatalf("The frame is in the state: %q", state)
+	}
+}
+
+// A frame that is being transmitted is restored, also to the screen not in use
+func TestWriteStateUnfinishedFrame(t *testing.T) {
+	image := base64.StdEncoding.EncodeToString(gradient_pixels(20, 10, 3, 1))
+	frame := base64.StdEncoding.EncodeToString(gradient_pixels(20, 10, 3, 2))
+	first, rest := frame[:400], frame[400:]
+	transmit := func(keys string) string { return fmt.Sprintf("\x1b_Ga=t,f=24,s=20,v=10,q=2,%s;%s\x1b\\", keys, image) }
+	for name, c := range map[string]struct{ start, end string }{
+		"by number": {
+			transmit("I=7") + "\x1b_Ga=f,I=7,f=24,s=20,v=10,m=1,q=2;" + first + "\x1b\\",
+			"\x1b_Ga=f,m=0,q=2;" + rest + "\x1b\\"},
+		"main screen": {
+			transmit("i=1") + "\x1b[?1049h\x1b_Ga=f,b=1,i=1,f=24,s=20,v=10,m=1,q=2;" + first + "\x1b\\",
+			"\x1b_Ga=f,b=1,m=0,q=2;" + rest + "\x1b\\\x1b[?1049l"},
+		"alternate screen and the one in use": {
+			transmit("i=1") + "\x1b[?47h" + transmit("i=2") + "\x1b[?47l\x1b_Ga=f,b=2,i=2,f=24,s=20,v=10,m=1,q=2;" + first + "\x1b\\" +
+				"\x1b_Ga=f,i=1,f=24,s=20,v=10,m=1,q=2;" + first + "\x1b\\",
+			"\x1b_Ga=f,b=2,m=0,q=2;" + rest + "\x1b\\\x1b_Gm=0,q=2;" + rest + "\x1b\\"},
+	} {
+		screen := func() *Screen {
+			s, err := NewScreen(20, 6, 10)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(s.Close)
+			s.CellWidth, s.CellHeight = 10, 20
+			return s
+		}
+		frames := func(s *Screen) (ans int) {
+			for _, gm := range []*graphics_manager{s.main_grman, s.alt_grman} {
+				for _, img := range gm.images {
+					ans += len(img.extra_frames)
+				}
+			}
+			return
+		}
+		a := screen()
+		parser := NewParser(a)
+		parser.Parse([]byte(c.start))
+		for _, state := range []string{a.WriteState(), a.write_state(0, nil)} {
+			original, b := screen(), screen()
+			NewParser(original).Parse([]byte(c.start + c.end))
+			bp := NewParser(b)
+			parse_in_reads(bp, state)
+			bp.Parse([]byte(c.end))
+			if frames(original) == 0 || frames(b) != frames(original) {
+				t.Fatalf("%s: %d frames instead of %d", name, frames(b), frames(original))
+			}
+			if want, got := state_dump(original), state_dump(b); want != got {
+				t.Fatalf("%s: the state of the screen is not reproduced\nwant:\n%.3000s\ngot:\n%.3000s", name, want, got)
+			}
+		}
+	}
+}
+
+func compute_frame_changes(s *Screen) {
+	for {
+		job, ok := s.NextFrameChangesJob(time.Now().Add(time.Hour))
+		if !ok {
+			return
+		}
+		s.StoreFrameChanges(job.Compute())
+	}
+}
+
+// A client that attaches is sent only what changed in frames that are not drawn
+// over another one, which remain independent of each other
+func TestWriteStateFrameChanges(t *testing.T) {
+	const width, height = 80, 40
+	r := rand.New(rand.NewPCG(1, 2))
+	noise := func(bpp int) []byte {
+		ans := make([]byte, width*height*bpp)
+		for i := range ans {
+			ans[i] = byte(r.Uint32())
+		}
+		return ans
+	}
+	changed := func(pixels []byte, bpp, x, y int) []byte {
+		ans := bytes.Clone(pixels)
+		for row := y; row < y+3; row++ {
+			for i := (row*width + x) * bpp; i < (row*width+x+5)*bpp; i++ {
+				ans[i] ^= 0x55
+			}
+		}
+		return ans
+	}
+	cmd := func(keys string, bpp int, pixels []byte) string {
+		return string(graphics_command_with_data(fmt.Sprintf("%s,f=%d,s=%d,v=%d,q=2", keys, 8*bpp, width, height), pixels))
+	}
+	screen := func(input string) *Screen {
+		s, err := NewScreen(20, 6, 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(s.Close)
+		s.CellWidth, s.CellHeight = 10, 20
+		NewParser(s).Parse([]byte(input))
+		return s
+	}
+	for _, bpp := range []int{3, 4} {
+		a, b := noise(bpp), noise(bpp)
+		frames := [][]byte{
+			changed(a, bpp, 0, 0),
+			changed(a, bpp, 75, 37), // the bottom right corner
+			changed(a, bpp, 75, 37), // the same as the previous one
+			b,                       // everything changed
+			changed(a, bpp, 30, 20), // close to the first frame, not the previous one
+		}
+		input := cmd("a=t,i=1", bpp, a)
+		for _, f := range frames {
+			input += cmd("a=f,i=1", bpp, f)
+		}
+		for name, c := range map[string]struct{ input, edit string }{
+			"main screen": {input, "\x1b[m"},
+			// a=c cannot be used on the screen that is not in use
+			"unused screen": {"\x1b[?1049h" + input + "\x1b[?1049l", "\x1b[?1049h"},
+		} {
+			name = fmt.Sprintf("%s %d", name, bpp)
+			if !check_state_round_trip(t, name, 20, 6, 10, c.input) {
+				t.Fatalf("%s: not checked", name)
+			}
+			original := screen(c.input)
+			// until the frames are compared they are sent whole
+			if state := original.write_state(0, nil); strings.Contains(state, "a=f,i=1,r=2,") {
+				t.Fatalf("%s: changes were sent without being computed", name)
+			}
+			compute_frame_changes(original)
+			state := original.write_state(0, nil)
+			// only two of the images are sent whole
+			if limit := 3 * len(a) * 4 / 3; len(state) > limit {
+				t.Fatalf("%s: the state is %d bytes, more than %d", name, len(state), limit)
+			}
+			// changing a frame does not change those that were sent relative to it
+			edit := c.edit + cmd("a=f,i=1,r=1,X=1", bpp, noise(bpp)) + cmd("a=f,i=1,r=2,X=1", bpp, noise(bpp))
+			restored := screen(state)
+			NewParser(original).Parse([]byte(edit))
+			NewParser(restored).Parse([]byte(edit))
+			if want, got := state_dump(original), state_dump(restored); want != got {
+				t.Fatalf("%s: frames are not independent\nwant:\n%.3000s\ngot:\n%.3000s", name, want, got)
+			}
+		}
+	}
+}
+
+// Changes computed from pixels that have changed since are not used
+//
+//kitty:race
+func TestWriteStateStaleFrameChanges(t *testing.T) {
+	const width, height = 80, 40
+	// noise, so that changes are much smaller than whole frames
+	frame := func(keys string, seed uint64) string {
+		r := rand.New(rand.NewPCG(1, 2))
+		pixels := make([]byte, width*height*3)
+		for i := range pixels {
+			pixels[i] = byte(r.Uint32())
+		}
+		pixels[3*seed] ^= 0xff
+		return string(graphics_command_with_data(fmt.Sprintf("%s,f=24,s=%d,v=%d,q=2", keys, width, height), pixels))
+	}
+	input := frame("a=t,i=1", 1) + frame("a=f,i=1", 1) + frame("a=f,i=1", 1)
+	// editing the first frame, the previous one and the frame itself, deleting frames
+	for _, edit := range []string{
+		frame("a=f,i=1,r=1,X=1", 90), frame("a=f,i=1,r=2,X=1", 90), frame("a=f,i=1,r=3,X=1", 90),
+		"\x1b_Ga=d,d=f,i=1,r=1,q=2\x1b\\", "\x1b_Ga=d,d=f,i=1,r=2,q=2\x1b\\",
+	} {
+		for _, edit_while_computing := range []bool{false, true} {
+			s, err := NewScreen(20, 6, 10)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(s.Close)
+			s.CellWidth, s.CellHeight = 10, 20
+			p := NewParser(s)
+			p.Parse([]byte(input))
+			if edit_while_computing {
+				job, ok := s.NextFrameChangesJob(time.Now().Add(time.Hour))
+				if !ok {
+					t.Fatal("No job")
+				}
+				done := make(chan FrameChanges)
+				go func() { done <- job.Compute() }()
+				p.Parse([]byte(edit))
+				s.StoreFrameChanges(<-done)
+			} else {
+				compute_frame_changes(s)
+				p.Parse([]byte(edit))
+			}
+			for range 2 {
+				restored, err := NewScreen(20, 6, 10)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(restored.Close)
+				restored.CellWidth, restored.CellHeight = 10, 20
+				parse_in_reads(NewParser(restored), s.write_state(0, nil))
+				if want, got := state_dump(s), state_dump(restored); want != got {
+					t.Fatalf("Not reproduced after %q\nwant:\n%.3000s\ngot:\n%.3000s", edit[:20], want, got)
+				}
+				compute_frame_changes(s)
+			}
+		}
+	}
+}
+
+// What the daemon does not send, it does not compute or keep
+func TestFrameChangesNotKept(t *testing.T) {
+	const width, height = 80, 80
+	r := rand.New(rand.NewPCG(1, 2))
+	noise := func(num int) []byte {
+		ans := make([]byte, num)
+		for i := range ans {
+			ans[i] = byte(r.Uint32())
+		}
+		return ans
+	}
+	screen := func(input string) *Screen {
+		s, err := NewScreen(20, 6, 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(s.Close)
+		s.CellWidth, s.CellHeight = 10, 20
+		NewParser(s).Parse([]byte(input))
+		return s
+	}
+	cmd := func(keys string, side int, data []byte) string {
+		return string(graphics_command_with_data(fmt.Sprintf("%s,f=24,s=%d,v=%d,q=2", keys, side, side), data))
+	}
+	transmit := cmd("a=t,i=1", width, noise(width*height*3))
+
+	// frames that are only a part of the image would be stored whole by the client
+	part := noise(40 * 40 * 3)
+	input := transmit + cmd("a=f,i=1,x=1", 40, part)
+	part[0] ^= 0xff
+	s := screen(input + cmd("a=f,i=1,x=1", 40, part))
+	compute_frame_changes(s)
+	if restored := screen(s.write_state(0, nil)); state_dump(s) != state_dump(restored) {
+		t.Fatalf("Partial frames are not reproduced:\n%.3000s\n%.3000s", state_dump(s), state_dump(restored))
+	}
+
+	// a change that is not smaller than its raw frame, as all but the last row differs
+	const small = 40
+	first := noise(small * small * 3)
+	second := append(noise(small*(small-1)*3), first[small*(small-1)*3:]...)
+	s = screen(cmd("a=t,i=1", small, first) + cmd("a=f,i=1", small, second))
+	before := s.ImageDataMemory()
+	compute_frame_changes(s)
+	if after := s.ImageDataMemory(); after != before {
+		t.Fatalf("Changes that are not sent use %d bytes", after-before)
+	}
+
+	// removed images are not waiting to be compared
+	NewParser(s).Parse([]byte(cmd("a=f,i=1", small, noise(small*small*3)) + "\x1b_Ga=d,d=I,i=1,q=2\x1b\\"))
+	if s.HasFrameChangesToCompute() {
+		t.Fatal("A removed image is still to be compared")
 	}
 }

@@ -45,6 +45,7 @@ func new_graphics_command(imgd *image_data) *graphics.GraphicsCommand {
 
 func gc_for_image(imgd *image_data, frame_num int, frame *image_frame) *graphics.GraphicsCommand {
 	gc := new_graphics_command(imgd)
+	gc.UseZstd = use_zstd
 	gc.SetDataWidth(uint64(frame.width)).SetDataHeight(uint64(frame.height))
 	gc.SetQuiet(graphics.GRT_quiet_silent)
 	gc.SetFormat(frame.transmission_format)
@@ -159,11 +160,17 @@ func transmit_file(imgd *image_data, frame_num int, frame *image_frame) (err err
 		fname = f.Name()
 	}
 	gc := gc_for_image(imgd, frame_num, frame)
-	gc.SetTransmission(utils.IfElse(is_temp, graphics.GRT_transmission_tempfile, graphics.GRT_transmission_file))
+	var payload []byte
+	if is_temp {
+		gc.SetTransmission(graphics.GRT_transmission_tempfile)
+		payload = utils.UnsafeStringToBytes(fname)
+	} else {
+		payload = gc.SetFile(fname, use_verified_files)
+	}
 	if data_size > 0 {
 		gc.SetDataSize(uint64(data_size))
 	}
-	return gc.WriteWithPayloadTo(os.Stdout, utils.UnsafeStringToBytes(fname))
+	return gc.WriteWithPayloadTo(os.Stdout, payload)
 }
 
 func transmit_stream(imgd *image_data, frame_num int, frame *image_frame) (err error) {
@@ -278,7 +285,7 @@ func transmit_image(imgd *image_data, no_trailing_newline bool) {
 	var f func(*image_data, int, *image_frame) error
 	if opts.TransferMode != "detect" {
 		switch opts.TransferMode {
-		case "file":
+		case "file", "verified-file":
 			f = transmit_file
 		case "memory":
 			f = transmit_shm
@@ -289,7 +296,8 @@ func transmit_image(imgd *image_data, no_trailing_newline bool) {
 	if f == nil && transfer_by_memory == supported && imgd.frames[0].in_memory_bytes != nil {
 		f = transmit_shm
 	}
-	if f == nil && transfer_by_file == supported {
+	// files can be readable with t=F when the temporary file used for detection is not
+	if f == nil && (transfer_by_file == supported || (use_verified_files && imgd.frames[0].in_memory_bytes == nil)) {
 		f = transmit_file
 	}
 	if f == nil {

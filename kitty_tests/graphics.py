@@ -12,6 +12,7 @@ from contextlib import suppress
 from dataclasses import dataclass
 from io import BytesIO
 from typing import cast
+from unittest.mock import patch
 
 from kitty.fast_data_types import base64_decode, base64_encode, load_png_data, shm_unlink, shm_write
 
@@ -608,9 +609,45 @@ class TestGraphics(BaseTest):
         self.assertFalse(os.path.exists(f.name), f'Temp file at {f.name} was not deleted')
         with suppress(FileNotFoundError):
             f.close()
-        f = load_temp('')
-        self.assertTrue(os.path.exists(f.name), f'Temp file at {f.name} was deleted')
-        f.close()
+        # Files that are not temporary files of the protocol are not read with t=t
+        generic_error = 'EBADF:Failed to read image file'
+        with tempfile.TemporaryDirectory() as tdir:
+            other = os.path.join(tdir, 'other')
+            with open(other, 'wb') as of:
+                of.write(random_data)
+            # a link in a temporary directory to a file that is not in one
+            link = os.path.join(tdir, 'tty-graphics-protocol-link')
+            os.symlink('/etc/hosts', link)
+            for path in (other, link):
+                self.ae(pl(path, s=1, v=1, t='t'), generic_error, path)
+                self.assertTrue(os.path.lexists(path), f'{path} was deleted')
+
+        # The payload that the Python kittens use for t=F
+        from kittens.tui.images import verified_file_payload
+
+        with tempfile.NamedTemporaryFile() as vf:
+            vf.write(random_data), vf.flush()
+            sl(verified_file_payload(vf.name).decode(), s=1024, v=8, t='F', expecting_data=random_data)
+
+        # The path of a temporary file can be changed after it is resolved, so
+        # no symlinks are followed when opening or removing it
+        from kitty.utils import delete_temp_image_file, open_temp_image_file
+
+        with tempfile.TemporaryDirectory() as tdir:
+            link = os.path.join(tdir, 'tty-graphics-protocol-link')
+            os.symlink('/etc/hosts', link)
+            real_dir = os.path.join(tdir, 'real')
+            os.mkdir(real_dir)
+            victim = os.path.join(real_dir, 'tty-graphics-protocol-victim')
+            open(victim, 'wb').close()
+            dir_link = os.path.join(tdir, 'dir-link')
+            os.symlink(real_dir, dir_link)
+            with patch('os.path.realpath', lambda path, **kw: os.fspath(path)):
+                self.ae(open_temp_image_file(link), -1)
+                delete_temp_image_file(os.path.join(dir_link, os.path.basename(victim)))
+                self.assertTrue(os.path.exists(victim), 'A file was removed via a symlink')
+            delete_temp_image_file(victim)
+            self.assertFalse(os.path.exists(victim))
 
         # Test loading from POSIX SHM
         name = '/kitty-test-shm'

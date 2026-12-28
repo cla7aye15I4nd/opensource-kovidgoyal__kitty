@@ -168,7 +168,13 @@ type graphics_manager struct {
 	cache map[image_and_frame]cached_image_data
 	// When the data of the frames that could be compressed was added, see graphics_compress.go
 	uncompressed map[image_and_frame]time.Time
-	cache_size   uint64
+	// The changes of frames, and when the images whose frames are to be compared
+	// last changed, see graphics_changes.go
+	changes        map[image_and_frame]*frame_change
+	changed_images map[uint64]time.Time
+	// Counts the data stored in the cache, see cached_image_data.version
+	version_counter uint64
+	cache_size      uint64
 	// The code and message of the error of the command being handled, empty if there is none
 	command_response string
 	// Counts the use of images
@@ -187,7 +193,7 @@ type graphics_manager struct {
 
 // A graphics manager that asks policy which files it may read
 func new_graphics_manager(policy *ImageFilePolicy) *graphics_manager {
-	return &graphics_manager{storage_limit: default_storage_limit, cache: make(map[image_and_frame]cached_image_data), uncompressed: make(map[image_and_frame]time.Time), images_by_client_id: make(map[uint32]*graphics_image), policy: policy}
+	return &graphics_manager{storage_limit: default_storage_limit, cache: make(map[image_and_frame]cached_image_data), uncompressed: make(map[image_and_frame]time.Time), changes: make(map[image_and_frame]*frame_change), changed_images: make(map[uint64]time.Time), images_by_client_id: make(map[uint32]*graphics_image), policy: policy}
 }
 
 // The images the manager has
@@ -323,6 +329,7 @@ func (self *graphics_manager) delete_image_at(i int) {
 	img := self.images[i]
 	delete(self.images_by_client_id, img.client_id) // zero is never a key
 	self.free_image_resources(img)
+	delete(self.changed_images, img.internal_id) // there is nothing left to compare
 	self.images = slices.Delete(self.images, i, i+1)
 }
 
@@ -503,11 +510,14 @@ func (b *query_keys) put(g *GraphicsCommand) {
 // Matches supported_keys_for_query()
 func supported_keys_for_query(g *GraphicsCommand) string {
 	action := g.Report_supported
-	if action == 0 || !strings.ContainsRune("tTqpdfacr", rune(action)) {
+	if action == 0 || !strings.ContainsRune("tTqpdfacru", rune(action)) {
 		return ""
 	}
 	var b query_keys
 	b.printf(",e=%c", action)
+	if (g.Screen_buffer == 1 || g.Screen_buffer == 2) && strings.ContainsRune("fau", rune(action)) {
+		b.uint('b', g.Screen_buffer)
+	}
 	switch action {
 	case 't', 'T', 'q', 'f':
 		b.flag('t', g.Transmission_type)

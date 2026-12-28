@@ -125,10 +125,28 @@ Detailed list of changes
 1.0.0 [future]
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
+- Graphics protocol: Add the :ref:`verified file <graphics_verified_files>`
+  transmission medium (``t=F``), in which programs send the metadata of a file
+  along with its path, so that it cannot be used to find out about the existence
+  and size of files. The kittens use it in terminals that support it,
+  and :code:`icat` has a new ``--transfer-mode=verified-file`` to use it without
+  detecting support
+
+- Graphics protocol: Add the ``a=u`` action to :ref:`remove the id of an image
+  <graphics_remove_id>` and the ``b`` key to :ref:`change the images of the
+  screen that is not in use <graphics_screen_buffer>`
+
+- Graphics protocol: **Behavior change:** Temporary files (``t=t``) are now only
+  read if they are in a temporary directory and have
+  :code:`tty-graphics-protocol` in their path, so that programs cannot use them
+  to find out about the existence and size of other files
+
 - Graphics protocol: Add :rfc:`Zstandard <8878>` compression of image data, with an
   optional filter that compresses photographs much better, using ``o=s`` and
   ``o=p``. Domains use it to send less image data when attaching over slow
-  links. Building kitty now needs ``libzstd``
+  links. The :code:`icat`, :code:`diff`, :code:`pager` and :code:`choose-files`
+  kittens use it to send image data in escape codes, when the terminal supports
+  it, which is faster, especially over SSH. Building kitty now needs ``libzstd``
 
 - Graphics protocol: Do not report the size of a PNG file when it is too large to
   be used as an animation frame

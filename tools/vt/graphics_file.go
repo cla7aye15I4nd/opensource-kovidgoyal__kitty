@@ -5,12 +5,15 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 
 	"github.com/kovidgoyal/go-shm/v3"
+	"golang.org/x/sys/unix"
 )
 
 // Loading the data of images from files and POSIX shared memory, matches the code of graphics.c that reads files, which
@@ -30,7 +33,7 @@ type ImageFilePolicy struct {
 	// kitty/utils.py. Matches is_ok_to_read_image_fd()
 	OkToReadFile func(path string, f *os.File) bool
 	// Remove a temporary file after its image was loaded, only files with tty-graphics-protocol in their name are
-	// passed. If it is nil the file is removed if it is in a directory for temporary files. Matches safe_delete_temp_file()
+	// passed. If it is nil DeleteTempImageFile() is used. Matches safe_delete_temp_file()
 	DeleteTempFile func(path string)
 	// Unlink a shared memory object after its image was loaded. If it is nil it is unlinked.
 	UnlinkSharedMemory func(name string)
@@ -77,17 +80,137 @@ func is_path_in_temp_dir(path string) bool {
 	}
 	path = realpath(path)
 	sep := string(filepath.Separator)
-	for _, q := range []string{"/tmp", "/dev/shm", os.Getenv("TMPDIR"), os.TempDir()} {
+	for _, q := range temp_dirs() {
 		// Whole components are compared so that /tmp does not match /tmpdata
-		if q = realpath(q); q != "" && (path == q || strings.HasPrefix(path, strings.TrimSuffix(q, sep)+sep)) {
+		if path == q || strings.HasPrefix(path, strings.TrimSuffix(q, sep)+sep) {
 			return true
 		}
 	}
 	return false
 }
 
-// Whether path is in a directory for temporary files, the files that are removed by default, see ImageFilePolicy.DeleteTempFile
-func IsPathInTempDir(path string) bool { return is_path_in_temp_dir(path) }
+// The directories for temporary files, matches temp_dirs() in kitty/utils.py
+func temp_dirs() (ans []string) {
+	// /var/shm and /var/run/shm are for shared memory on NetBSD and DragonFly
+	for _, q := range []string{"/tmp", "/dev/shm", "/var/shm", "/var/run/shm", os.Getenv("TMPDIR"), os.TempDir()} {
+		if q = realpath(q); q != "" {
+			ans = append(ans, q)
+		}
+	}
+	return
+}
+
+// Open for reading without blocking on FIFOs, retrying when interrupted
+func openat(dirfd int, name string, flags int) (fd int, err error) {
+	for {
+		if fd, err = unix.Openat(dirfd, name, flags|unix.O_RDONLY|unix.O_CLOEXEC, 0); !errors.Is(err, unix.EINTR) {
+			return
+		}
+	}
+}
+
+// Open the parent directory of relpath in the directory root without following any symlinks in relpath. Returns it and
+// the name of relpath in it. Matches open_parent_beneath() in kitty/utils.py
+func open_parent_beneath(root, relpath string) (fd int, name string, err error) {
+	if fd, err = openat(unix.AT_FDCWD, root, unix.O_DIRECTORY); err != nil {
+		return
+	}
+	parts := strings.Split(relpath, string(filepath.Separator))
+	for _, x := range parts[:len(parts)-1] {
+		child, err := openat(fd, x, unix.O_DIRECTORY|unix.O_NOFOLLOW)
+		_ = unix.Close(fd)
+		if err != nil {
+			return -1, "", err
+		}
+		fd = child
+	}
+	return fd, parts[len(parts)-1], nil
+}
+
+// Open the file relpath in the directory root without following any symlinks in relpath, matches open_beneath() in
+// kitty/utils.py
+func open_beneath(root, relpath string) (*os.File, error) {
+	parent, name, err := open_parent_beneath(root, relpath)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = unix.Close(parent) }()
+	fd, err := openat(parent, name, unix.O_NOFOLLOW|unix.O_NONBLOCK)
+	if err != nil {
+		return nil, err
+	}
+	return os.NewFile(uintptr(fd), filepath.Join(root, relpath)), nil
+}
+
+// Split the resolved path of a temporary file of the graphics protocol into its temporary directory and the rest,
+// matches split_temp_image_path() in kitty/utils.py
+func split_temp_image_path(path string) (root, relpath string, found bool) {
+	if !strings.Contains(path, "tty-graphics-protocol") {
+		return
+	}
+	// The shortest one, as the fewer components are trusted the better
+	roots := temp_dirs()
+	slices.SortFunc(roots, func(a, b string) int { return len(a) - len(b) })
+	sep := string(filepath.Separator)
+	for _, root := range roots {
+		if relpath, found = strings.CutPrefix(path, strings.TrimSuffix(root, sep)+sep); found {
+			return root, relpath, true
+		}
+	}
+	return "", "", false
+}
+
+// The absolute path with symlinks and .. resolved, the file must exist
+func resolve_existing_path(path string) (string, error) {
+	if !filepath.IsAbs(path) {
+		cwd, err := os.Getwd()
+		if err != nil {
+			return "", err
+		}
+		// not filepath.Join() as that would remove .. before symlinks are resolved
+		path = cwd + string(filepath.Separator) + path
+	}
+	return filepath.EvalSymlinks(path)
+}
+
+// Open path if it may be read as a temporary file, matches open_temp_image_file() in kitty/utils.py
+func open_temp_image_file(path string) (*os.File, error) {
+	// Resolved so that neither symlinks nor .. can be used to refer to other files
+	resolved, err := resolve_existing_path(path)
+	if err != nil {
+		return nil, err
+	}
+	if root, relpath, found := split_temp_image_path(resolved); found {
+		// the path can be changed by now, so no symlinks in it are followed
+		return open_beneath(root, relpath)
+	}
+	return nil, fmt.Errorf("Not a temporary file: %s", path)
+}
+
+// Remove the temporary file of the graphics protocol at path, if it is one. Matches delete_temp_image_file() in
+// kitty/utils.py
+func DeleteTempImageFile(path string) error {
+	dir, name := filepath.Split(path)
+	if dir == "" {
+		dir = "."
+	}
+	parent, err := resolve_existing_path(dir)
+	if err == nil {
+		// The name itself is not resolved, as removing a symlink removes only it
+		if root, relpath, found := split_temp_image_path(filepath.Join(parent, name)); found {
+			// as for opening, the path can be changed by now
+			var fd int
+			if fd, name, err = open_parent_beneath(root, relpath); err == nil {
+				err = unix.Unlinkat(fd, name, 0)
+				_ = unix.Close(fd)
+			}
+		}
+	}
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	return err
+}
 
 // The default for ImageFilePolicy.OkToReadPath, refuses the files of the kernel and devices, other than shared memory.
 // Matches is_ok_to_read_image_path() in kitty/utils.py
@@ -148,17 +271,15 @@ func (self *ImageFilePolicy) ok_to_read_file(path string, f *os.File) bool {
 	return is_ok_to_read_image_file(path, f)
 }
 
-// Remove the temporary file at path using DeleteTempFile or by default if it is in a temporary directory
+// Remove the temporary file at path using DeleteTempFile or by default DeleteTempImageFile()
 func (self *ImageFilePolicy) delete_temp_file(path string) {
 	if self == nil {
 		return
 	}
 	if self.DeleteTempFile != nil {
 		self.DeleteTempFile(path)
-	} else if is_path_in_temp_dir(path) {
-		if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
-			self.log_error("Failed to remove the temporary image file: %s with error: %s", path, err)
-		}
+	} else if err := DeleteTempImageFile(path); err != nil {
+		self.log_error("Failed to remove the temporary image file: %s with error: %s", path, err)
 	}
 }
 
@@ -201,11 +322,52 @@ func (self *graphics_manager) read_img_file(f io.ReaderAt, size int64, sz uint64
 	return true
 }
 
+// Split the payload of t=F into size:mtime:ctime:file_id: and the path, matches file_metadata_size() in graphics.c
+func split_file_metadata(payload string) (metadata, path string, ok bool) {
+	pos := 0
+	for range 4 {
+		i := strings.IndexByte(payload[pos:], ':')
+		if i < 0 {
+			return "", "", false
+		}
+		pos += i + 1
+	}
+	return payload[:pos], payload[pos:], true
+}
+
+func timespec_to_ns(t unix.Timespec) (int64, bool) {
+	sec, nsec := int64(t.Sec), int64(t.Nsec)
+	if sec >= math.MaxInt64/1_000_000_000 || sec <= math.MinInt64/1_000_000_000 {
+		return 0, false
+	}
+	return sec*1_000_000_000 + nsec, true
+}
+
+// Whether the metadata sent by the program is that of the file. Matches file_metadata_matches() in graphics.c
+func file_metadata_matches(s *unix.Stat_t, metadata string) bool {
+	if s.Mode&unix.S_IFMT != unix.S_IFREG {
+		return false
+	}
+	mtime, mtime_ok := timespec_to_ns(s.Mtim)
+	ctime, ctime_ok := timespec_to_ns(s.Ctim)
+	// Zero means not available, such values are too easy to guess
+	if !mtime_ok || !ctime_ok || ctime == 0 || s.Ino == 0 {
+		return false
+	}
+	return metadata == fmt.Sprintf("%d:%d:%d:%d:", s.Size, mtime, ctime, uint64(s.Ino))
+}
+
 // Open the file fname and read the data of an image from it. Only regular files are read, reading from FIFOs and devices can block forever or have side effects. Returns whether the
 // file was opened and whether the data was read.
-func (self *graphics_manager) read_image_file(g *GraphicsCommand, fname string, max_to_read uint64) (was_opened, ok bool) {
-	// O_NONBLOCK so that opening a FIFO does not block
-	f, err := os.OpenFile(fname, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+func (self *graphics_manager) read_image_file(g *GraphicsCommand, transmission_type byte, fname, metadata string, max_to_read uint64) (was_opened, ok bool) {
+	var f *os.File
+	var err error
+	if transmission_type == 't' {
+		f, err = open_temp_image_file(fname)
+	} else {
+		// O_NONBLOCK so that opening a FIFO does not block
+		f, err = os.OpenFile(fname, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	}
 	if err != nil {
 		self.fail_image_file("Failed to open file for graphics transmission: %s with error: %s", fname, err)
 		return false, false
@@ -227,6 +389,11 @@ func (self *graphics_manager) read_image_file(g *GraphicsCommand, fname string, 
 	}
 	if !st.Mode().IsRegular() {
 		self.fail_image_file("The image file: %s is not a regular file", fname)
+		return true, false
+	}
+	var s unix.Stat_t
+	if transmission_type == 'F' && (unix.Fstat(int(f.Fd()), &s) != nil || !file_metadata_matches(&s, metadata)) {
+		self.fail_image_file("Refusing to read image file: %s as its metadata does not match", fname)
 		return true, false
 	}
 	return true, self.read_img_file(f, st.Size(), uint64(g.Data_sz), uint64(g.Data_offset), max_to_read)
@@ -265,12 +432,27 @@ func (self *graphics_manager) load_image_data_from_file(g *GraphicsCommand, tran
 		}
 		return true, ok
 	}
+	metadata := ""
+	if transmission_type == 'F' {
+		var found bool
+		if metadata, fname, found = split_file_metadata(fname); !found {
+			self.fail_image_file("Refusing to read image file as its metadata is missing")
+			return false, false
+		}
+	}
 	// The policy has to be checked before the file is opened, see ImageFilePolicy.OkToReadPath
 	if !self.policy.ok_to_read_path(fname) {
 		self.fail_image_file("Refusing to read image file: %s as permission was denied", fname)
 		return false, false
 	}
-	return self.read_image_file(g, fname, max_to_read)
+	// The metadata is also checked before opening, so that without it files are not opened and the time taken does not
+	// depend much on whether they exist
+	var s unix.Stat_t
+	if transmission_type == 'F' && (unix.Stat(fname, &s) != nil || !file_metadata_matches(&s, metadata)) {
+		self.fail_image_file("Refusing to read image file: %s as its metadata does not match", fname)
+		return false, false
+	}
+	return self.read_image_file(g, transmission_type, fname, metadata, max_to_read)
 }
 
 // Load the data of an image from the file or shared memory object that the payload is the name of. Matches the file

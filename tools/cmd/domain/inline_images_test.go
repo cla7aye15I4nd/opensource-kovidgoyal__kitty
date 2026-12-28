@@ -53,6 +53,7 @@ func TestInlineImages(t *testing.T) {
 		{image_command("a=T,f=24,t=f,s=2,v=2,q=2", "small"), image_command("a=T,f=24,s=2,v=2,q=2,F=1,m=0", files["small"]), "f:small:0:0:12"},
 		{image_command("t=s,O=3,s=1,v=3,S=12,i=7", "small"), image_command("s=1,v=3,i=7,F=1,m=0", files["small"]), "s:small:3:12:12"},
 		{image_command("a=q,f=100,t=t,i=1", "small"), image_command("a=q,f=100,i=1,F=1,m=0", files["small"]), "t:small:0:0:400000000"},
+		{image_command("f=100,t=F,i=1", "small"), image_command("f=100,i=1,F=1,m=0", files["small"]), "F:small:0:0:400000000"},
 		// a file that cannot be read has no data
 		{image_command("f=100,t=f,i=1", "missing"), image_command("f=100,i=1,F=1,m=0", ""), "f:missing:0:0:400000000"},
 		// only the pixels are read, as the client refuses more
@@ -70,6 +71,16 @@ func TestInlineImages(t *testing.T) {
 			expect(run(data[:i], data[i:]), want)
 		}
 		expect(run(strings.Split(data, "")...), want)
+	}
+	// every chunk of a command for the other screen needs the keys that say so
+	chunks := strings.SplitAfter(run(image_command("a=f,b=1,i=1,t=f,f=100", "large")), string_terminator)
+	if len(chunks) < 3 {
+		t.Fatalf("The data was not sent in chunks: %d", len(chunks))
+	}
+	for _, c := range chunks[1 : len(chunks)-1] {
+		if !strings.HasPrefix(c, graphics_command_start+"a=f,b=1,m=") {
+			t.Fatalf("Unexpected start of a chunk: %#v", c[:20])
+		}
 	}
 	for _, x := range []string{
 		"plain", "\x1b[m\x1b_", "\x1b_Ga=T,t=d,f=24;AAAA\x1b\\x", "\x1b_Ga=d\x1b\\", "\x1b_Gt=f;abc", "\x1b_@kitty-cmd{}\x1b\\",

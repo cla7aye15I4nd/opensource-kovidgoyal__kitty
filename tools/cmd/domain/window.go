@@ -131,6 +131,8 @@ type window struct {
 	last_process_info_at   time.Time
 	// Set when the program has ended, the window is then kept to show its final state
 	ended bool
+	// Set when the window is removed from the daemon
+	removed bool
 	// Failures to load images that were logged
 	num_image_errors int
 }
@@ -208,8 +210,8 @@ func (d *daemon) new_window_with_screen(uid string, args *NewWindowArgs, termina
 	}
 	p.ReadData = w.image_data_for_screen
 	p.DeleteTempFile = func(path string) {
-		if w.removes_image_files() && vt.IsPathInTempDir(path) {
-			if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if w.removes_image_files() {
+			if err := vt.DeleteTempImageFile(path); err != nil {
 				p.LogError(err.Error())
 			}
 		}
@@ -667,7 +669,7 @@ func (w *window) send_state_to_viewer(v *attachment) {
 func (w *window) parse(data []byte) {
 	if !w.broken {
 		w.use_screen(func() { w.parser.Parse(data) })
-		if !w.broken && w.screen.HasImagesToCompress() {
+		if !w.broken && (w.screen.HasImagesToCompress() || w.screen.HasFrameChangesToCompute()) {
 			w.d.compress_images_soon()
 		}
 	}
@@ -782,14 +784,15 @@ func (w *window) state(a *attachment, reset bool) []byte {
 	}
 	screen_state := ""
 	if !w.broken {
-		w.use_screen(func() { screen_state = w.screen.WriteState() })
+		var titles bytes.Buffer
+		w.host.write_titles(&titles)
+		w.use_screen(func() { screen_state = w.screen.WriteStateDeferringImages(titles.Bytes()) })
 	}
 	if w.broken {
 		b.WriteString("[The contents of this window could not be restored because of an error, see the log of the daemon]\r\n")
 		return b.Bytes()
 	}
 	b.WriteString(screen_state)
-	w.host.write_titles(&b)
 	// the start of a character or escape code whose end is yet to come
 	b.Write(a.inliner.process(w.parser.Unfinished()))
 	return b.Bytes()

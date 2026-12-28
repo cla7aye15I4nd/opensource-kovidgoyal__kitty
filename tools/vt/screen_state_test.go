@@ -4,6 +4,7 @@ package vt
 
 import (
 	"bytes"
+	"cmp"
 	"compress/zlib"
 	"encoding/base64"
 	"fmt"
@@ -90,7 +91,17 @@ func state_dump(s *Screen) string {
 	}
 	for _, gm := range []*graphics_manager{s.main_grman, s.alt_grman} {
 		imgs := slices.Clone(gm.images)
-		slices.SortFunc(imgs, func(a, b *graphics_image) int { return int(a.client_id) - int(b.client_id) })
+		// images without an id can be recreated in any order
+		first_ref := func(img *graphics_image) (ans string) {
+			for _, r := range img.refs {
+				ans += fmt.Sprintf("%d,%d ", r.start_row, r.start_column)
+			}
+			return
+		}
+		slices.SortFunc(imgs, func(a, b *graphics_image) int {
+			return cmp.Or(cmp.Compare(a.client_id, b.client_id), cmp.Compare(a.width, b.width), cmp.Compare(a.height, b.height),
+				cmp.Compare(first_ref(a), first_ref(b)))
+		})
 		for _, img := range imgs {
 			fmt.Fprintf(&b, "image %d %d %dx%d frames: %d %d %d %d\n", img.client_id, img.client_number, img.width, img.height,
 				len(img.extra_frames)+1, img.current_frame_index, img.animation_state, img.max_loops)
@@ -202,21 +213,23 @@ func check_state_round_trip(t *testing.T, name string, cols, lines, scrollback u
 	if a.Cursor.X >= a.columns && !a.linebuf.Line(min(a.Cursor.Y, a.lines-1)).Cells[a.columns-1].HasText() {
 		return false
 	}
-	state := a.WriteState()
-	b := screen()
-	parse_in_reads(NewParser(b), state)
-	if _, _, ok := a.cell_for_last_graphic_char(); !ok {
-		// it cannot be reproduced, see last_graphic_char()
-		b.last_graphic_char = a.last_graphic_char
-	}
-	if want, got := state_dump(a)+cells_dump(a), state_dump(b)+cells_dump(b); want != got {
-		wl, gl := strings.Split(want, "\n"), strings.Split(got, "\n")
-		for i := range min(len(wl), len(gl)) {
-			if wl[i] != gl[i] {
-				t.Fatalf("%s (%dx%d, scrollback %d): the state of the screen is not reproduced\ninput: %q\nstate: %q\nwant: %s\ngot:  %s", name, cols, lines, scrollback, input, state, wl[i], gl[i])
-			}
+	// also with every image that can be transmitted blank and filled later
+	for _, state := range []string{a.WriteState(), a.write_state(0, nil)} {
+		b := screen()
+		parse_in_reads(NewParser(b), state)
+		if _, _, ok := a.cell_for_last_graphic_char(); !ok {
+			// it cannot be reproduced, see last_graphic_char()
+			b.last_graphic_char = a.last_graphic_char
 		}
-		t.Fatalf("%s: the state of the screen is not reproduced\ninput: %q\nwant:\n%s\ngot:\n%s", name, input, want, got)
+		if want, got := state_dump(a)+cells_dump(a), state_dump(b)+cells_dump(b); want != got {
+			wl, gl := strings.Split(want, "\n"), strings.Split(got, "\n")
+			for i := range min(len(wl), len(gl)) {
+				if wl[i] != gl[i] {
+					t.Fatalf("%s (%dx%d, scrollback %d): the state of the screen is not reproduced\ninput: %q\nstate: %q\nwant: %s\ngot:  %s", name, cols, lines, scrollback, input, state, wl[i], gl[i])
+				}
+			}
+			t.Fatalf("%s: the state of the screen is not reproduced\ninput: %q\nwant:\n%s\ngot:\n%s", name, input, want, got)
+		}
 	}
 	return true
 }

@@ -17,10 +17,11 @@ import (
 
 var _ = fmt.Print
 
-func DetectSupport(timeout time.Duration) (memory, files, direct bool, err error) {
+func DetectSupport(timeout time.Duration) (memory, files, verified_files, direct, zstd bool, err error) {
 	temp_files_to_delete := make([]string, 0, 8)
 	shm_files_to_delete := make([]shm.MMap, 0, 8)
-	var direct_query_id, file_query_id, memory_query_id uint32
+	var direct_query_id, file_query_id, verified_file_query_id, memory_query_id uint32
+	var zstd_support graphics.ZstdSupport
 	lp, e := loop.NewForSimpleInteraction()
 	if e != nil {
 		err = e
@@ -61,12 +62,16 @@ func DetectSupport(timeout time.Duration) (memory, files, direct bool, err error
 		direct_query_id = g(graphics.GRT_transmission_direct, "123")
 		tf, err := images.CreateTempInRAM()
 		if err == nil {
-			file_query_id = g(graphics.GRT_transmission_tempfile, tf.Name())
 			temp_files_to_delete = append(temp_files_to_delete, tf.Name())
 			if _, err = tf.Write([]byte{1, 2, 3}); err != nil {
 				print_error("Failed to write to temporary file for data transfer, file based transfer is disabled. Error: %v", err)
 			}
 			tf.Close()
+			// before the t=t query, which removes the file
+			if payload, err := graphics.VerifiedFilePayload(tf.Name()); err == nil {
+				verified_file_query_id = g(graphics.GRT_transmission_verified_file, string(payload))
+			}
+			file_query_id = g(graphics.GRT_transmission_tempfile, tf.Name())
 		} else {
 			print_error("Failed to create temporary file for data transfer, file based transfer is disabled. Error: %v", err)
 		}
@@ -82,6 +87,10 @@ func DetectSupport(timeout time.Duration) (memory, files, direct bool, err error
 				print_error("Failed to create SHM for data transfer, memory based transfer is disabled. Error: %v", err)
 			}
 		}
+		if err := zstd_support.WriteQueriesToLoop(lp, graphics.GraphicsCommand{}, iid+1); err != nil {
+			return "", err
+		}
+		iid += graphics.NumOfZstdQueries
 		lp.QueueWriteString("\x1b[c")
 
 		return "", nil
@@ -97,12 +106,18 @@ func DetectSupport(timeout time.Duration) (memory, files, direct bool, err error
 		case loop.APC:
 			g := graphics.GraphicsCommandFromAPC(payload)
 			if g != nil {
+				if zstd_support.HandleResponse(g) {
+					zstd = zstd_support.Supported()
+					return
+				}
 				if g.ResponseMessage() == "OK" {
 					switch g.ImageId() {
 					case direct_query_id:
 						direct = true
 					case file_query_id:
 						files = true
+					case verified_file_query_id:
+						verified_files = true
 					case memory_query_id:
 						memory = true
 					}

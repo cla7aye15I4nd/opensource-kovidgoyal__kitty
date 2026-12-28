@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"slices"
+	"time"
 
 	"github.com/kovidgoyal/kitty/tools/pixelzstd"
 )
@@ -35,6 +36,8 @@ type cached_image_data struct {
 	encoding image_encoding
 	// The size of the pixels, which is what limits on the amount of data count, as C stores pixels
 	size uint64
+	// Unique to the pixels, it does not change when only their encoding does
+	version uint64
 	// The width of the rows of pixels and the number of bytes per pixel, only for image_zstd_planar, which cannot be
 	// decoded without them
 	width    uint32
@@ -113,15 +116,20 @@ func (self *graphics_manager) add_to_cache(x image_and_frame, data cached_image_
 	if data.encoding == image_raw {
 		data.size = uint64(len(data.data))
 	}
+	self.version_counter++
+	data.version = self.version_counter
 	self.cache[x] = data
 	self.cache_size += data.size
 	self.add_compression_candidate(x, data)
+	self.changed_images[x.image_id] = time.Now()
 }
 
 // Matches remove_from_cache()
 func (self *graphics_manager) remove_from_cache(x image_and_frame) {
 	if d, found := self.cache[x]; found {
 		self.cache_size -= d.size
+		delete(self.changes, x)
+		self.changed_images[x.image_id] = time.Now()
 		delete(self.cache, x)
 		delete(self.uncompressed, x)
 		if d.is_reusable {
@@ -144,10 +152,20 @@ func (self *graphics_manager) read_from_cache(x image_and_frame) ([]byte, bool) 
 	return ans, true
 }
 
-// Keep the pixels of the frame f of img and of the frames it is drawn over, for
-// frames whose pixels are likely to be needed again, so that they are not
-// decoded every time
+// Decode the data of the frame f of img and of the frames it is drawn over, for
+// frames whose pixels are about to be needed several times. The pixels can be
+// compressed again later.
+func (self *graphics_manager) decode_frame_chain(img *graphics_image, f *graphics_frame) {
+	self.decode_frames(img, f, false)
+}
+
+// As decode_frame_chain() but the pixels are not compressed, for frames whose
+// pixels are likely to be needed again and again
 func (self *graphics_manager) keep_decoded(img *graphics_image, f *graphics_frame) {
+	self.decode_frames(img, f, true)
+}
+
+func (self *graphics_manager) decode_frames(img *graphics_image, f *graphics_frame, keep bool) {
 	for range max_frame_chain_length {
 		if f == nil {
 			return
@@ -155,15 +173,29 @@ func (self *graphics_manager) keep_decoded(img *graphics_image, f *graphics_fram
 		x := image_and_frame{img.internal_id, f.id}
 		if d, found := self.cache[x]; found && d.encoding != image_raw {
 			if pixels, ok := self.read_from_cache(x); ok {
-				self.add_to_cache(x, cached_image_data{data: pixels})
+				self.store_decoded(x, pixels)
 			}
 		}
-		self.do_not_compress(x)
+		if keep {
+			self.do_not_compress(x)
+		}
 		if f.base_frame_id == 0 {
 			return
 		}
 		f = img.frame_for_id(f.base_frame_id)
 	}
+}
+
+// Store the pixels of the data of x in place of their encoded form
+func (self *graphics_manager) store_decoded(x image_and_frame, pixels []byte) {
+	d := self.cache[x]
+	if d.is_reusable {
+		release_image_buffer(d.data)
+	}
+	// the pixels are the same, so the version is kept
+	d = cached_image_data{data: pixels, size: d.size, version: d.version}
+	self.cache[x] = d
+	self.add_compression_candidate(x, d)
 }
 
 // Whether there is data for the frame f of img and for the frames it is drawn
