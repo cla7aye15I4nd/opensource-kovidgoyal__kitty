@@ -179,7 +179,18 @@ func TestHintMarking(t *testing.T) {
 	r(`2600:1901:0:b2bd::`, `2600:1901:0:b2bd::`) // ifconfig.me
 	r(`::1`, `::1`)
 	r(`255.255.255.256`)
+	r(`::ffff:192.168.1.1 64:ff9b::192.0.2.1.`, `::ffff:192.168.1.1`, `64:ff9b::192.0.2.1`)
+	r(`::ffff:999.1.1.1`)
 	r(`:1`)
+	r(`std::vector`)
+	r(`Foo::bar and std::cout`)
+	r(`addr ::1, fe80::1%lo0`, `::1`, `fe80::1`)
+	r(`inet6:fe80::1 src:2001:db8::1`, `fe80::1`, `2001:db8::1`)
+	r(`[IPv6:2001:db8::1] IPv6:::1`, `2001:db8::1`, `::1`)
+	r(`host_fe80::1`, `fe80::1`)
+	r(`my_d:: Vec::<u8>`)
+	r(`Ünï::Add Straße::Bar e` + "\u0301" + `::Add ::é`)
+	r(`地址fe80::1です サーバー::1`, `fe80::1`, `::1`)
 
 	reset()
 	opts.Type = "line"

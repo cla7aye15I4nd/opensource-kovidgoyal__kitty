@@ -211,6 +211,9 @@ func (self *Screen) set_mode_from_const(mode uint, val bool) {
 		}
 	case TOGGLE_ALT_SCREEN_1, TOGGLE_ALT_SCREEN_2, ALTERNATE_SCREEN:
 		if val == self.IsMainLineBuf() {
+			if !val && mode == TOGGLE_ALT_SCREEN_2 { // xterm clears the alternate screen when leaving it with 1047
+				self.clear_alt_screen()
+			}
 			self.toggle_screen_buffer(mode == ALTERNATE_SCREEN, mode == ALTERNATE_SCREEN)
 		}
 	case PENDING_UPDATE:
@@ -297,7 +300,7 @@ func (self *Screen) ReportModeStatus(which uint, private bool) {
 		known(m.DETAILED_MOUSE_EVENTS)
 	case IME_INPUT, IME_OPEN_CLOSE:
 		known(m.IME_INPUT)
-	case ALTERNATE_SCREEN:
+	case TOGGLE_ALT_SCREEN_1, TOGGLE_ALT_SCREEN_2, ALTERNATE_SCREEN:
 		known(!self.IsMainLineBuf())
 	case MOUSE_BUTTON_TRACKING:
 		known(m.MouseTrackingMode == BUTTON_MODE)

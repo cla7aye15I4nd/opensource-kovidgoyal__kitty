@@ -4768,6 +4768,13 @@ screen_handle_glyph_command(Screen *self, const GlyphCommand *cmd, const uint8_t
 // Modes {{{
 
 
+static void
+screen_clear_alt_screen(Screen *self) {
+    linebuf_clear(self->alt_linebuf, BLANK_CHAR);
+    bidi_note_maybe_unstamp(self->alt_linebuf);
+    grman_clear(self->alt_grman, true, self->cell_size);
+}
+
 void
 screen_toggle_screen_buffer(Screen *self, bool save_cursor, bool clear_alt_screen) {
     bool to_alt = self->linebuf == self->main_linebuf;
@@ -4777,11 +4784,7 @@ screen_toggle_screen_buffer(Screen *self, bool save_cursor, bool clear_alt_scree
     self->active_hyperlink_id = 0;
     reset_pixel_scroll(self, 0);
     if (to_alt) {
-        if (clear_alt_screen) {
-            linebuf_clear(self->alt_linebuf, BLANK_CHAR);
-            bidi_note_maybe_unstamp(self->alt_linebuf);
-            grman_clear(self->alt_grman, true, self->cell_size);
-        }
+        if (clear_alt_screen) screen_clear_alt_screen(self);
         if (save_cursor) screen_save_cursor(self);
         self->bidi.main_stash.mBDSM = self->modes.mBDSM;
         self->bidi.main_stash.mBIDI_AUTODETECT = self->modes.mBIDI_AUTODETECT;
@@ -4905,7 +4908,11 @@ set_mode_from_const(Screen *self, unsigned int mode, bool val) {
         case TOGGLE_ALT_SCREEN_2:
         case ALTERNATE_SCREEN:
             if (val && self->linebuf == self->main_linebuf) screen_toggle_screen_buffer(self, mode == ALTERNATE_SCREEN, mode == ALTERNATE_SCREEN);
-            else if (!val && self->linebuf != self->main_linebuf) screen_toggle_screen_buffer(self, mode == ALTERNATE_SCREEN, mode == ALTERNATE_SCREEN);
+            else if (!val && self->linebuf != self->main_linebuf) {
+                // xterm clears the alternate screen when leaving it with 1047
+                if (mode == TOGGLE_ALT_SCREEN_2) screen_clear_alt_screen(self);
+                screen_toggle_screen_buffer(self, mode == ALTERNATE_SCREEN, mode == ALTERNATE_SCREEN);
+            }
             break;
         case 7727 << 5: log_error("Application escape mode is not supported, the extended keyboard protocol should be used instead"); break;
         case PENDING_MODE << 5:
@@ -6473,6 +6480,8 @@ report_mode_status(Screen *self, unsigned int which, bool private) {
         KNOWN_MODE(IME_INPUT);
 #undef KNOWN_MODE
         case IME_OPEN_CLOSE: ans = self->modes.mIME_INPUT ? 1 : 2; break;
+        case TOGGLE_ALT_SCREEN_1:
+        case TOGGLE_ALT_SCREEN_2:
         case ALTERNATE_SCREEN: ans = self->linebuf == self->alt_linebuf ? 1 : 2; break;
         case MOUSE_BUTTON_TRACKING: ans = self->modes.mouse_tracking_mode == BUTTON_MODE ? 1 : 2; break;
         case MOUSE_MOTION_TRACKING: ans = self->modes.mouse_tracking_mode == MOTION_MODE ? 1 : 2; break;
@@ -11764,6 +11773,18 @@ WRAP0(bell)
 #define MODEFUNC(name) MND(name, METH_NOARGS) MND(set_##name, METH_O)
 
 static PyObject *
+set_image_command_token(Screen *self, PyObject *args) {
+    const char *token;
+    if (!PyArg_ParseTuple(args, "s", &token)) return NULL;
+    if (strlen(token) >= sizeof(self->image_command_token) || strchr(token, '|')) {
+        PyErr_SetString(PyExc_ValueError, "Invalid image command token");
+        return NULL;
+    }
+    snprintf(self->image_command_token, sizeof(self->image_command_token), "%s", token);
+    Py_RETURN_NONE;
+}
+
+static PyObject *
 test_create_write_buffer(Screen *screen UNUSED, PyObject *args UNUSED) {
     size_t s;
     uint8_t *buf = vt_parser_create_write_buffer(screen->vt_parser, &s);
@@ -12232,6 +12253,7 @@ test_ch_and_idx(PyObject *self UNUSED, PyObject *val) {
 
 static PyMethodDef methods[] = {
     METHODB(test_create_write_buffer, METH_NOARGS),
+    METHODB(set_image_command_token, METH_VARARGS),
     METHODB(test_commit_write_buffer, METH_VARARGS),
     METHODB(test_parse_written_data, METH_VARARGS),
     METHODB(test_verify_styles, METH_NOARGS),

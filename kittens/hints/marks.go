@@ -200,6 +200,27 @@ func linenum_group_processor(gd map[string]string) {
 	gd[`path`] = utils.Expanduser(gd[`path`])
 }
 
+// Whether ch is part of a word that an IPv6 address cannot touch. Scripts that
+// are written without spaces between words are excluded, as addresses are
+// directly adjacent to text in them.
+func is_identifier_char(ch rune) bool {
+	if unicode.In(ch, unicode.Han, unicode.Hiragana, unicode.Katakana, unicode.Hangul, unicode.Thai, unicode.Lao, unicode.Khmer, unicode.Myanmar) || ch == 'ー' {
+		return false
+	}
+	return ch == '_' || unicode.IsLetter(ch) || unicode.IsNumber(ch) || unicode.IsMark(ch)
+}
+
+// Whether the match text[s:e] is the continuation of a preceding word. An
+// address can follow an underscore, as in host_fe80::1, requiring a digit
+// avoids matching identifiers such as my_d::
+func continues_word(text string, s, e int) bool {
+	before, _ := utf8.DecodeLastRuneInString(text[:s])
+	if !is_identifier_char(before) {
+		return false
+	}
+	return before != '_' || !strings.ContainsAny(text[s:e], "0123456789")
+}
+
 var PostProcessorMap = sync.OnceValue(func() map[string]PostProcessorFunc {
 	return map[string]PostProcessorFunc{
 		"url": func(text string, s, e int) (int, int) {
@@ -223,7 +244,19 @@ var PostProcessorMap = sync.OnceValue(func() map[string]PostProcessorFunc {
 		"brackets": matching_remover("(", "{", "[", "<"),
 		"quotes":   matching_remover("'", `"`, "“", "‘"),
 		"ip": func(text string, s, e int) (int, int) {
+			// the pattern can match the end of a label as the first group of an
+			// address, for example the 6: in inet6:fe80::1, so retry after it
+			if continues_word(text, s, e) {
+				if i := strings.IndexByte(text[s:e], ':'); i > -1 {
+					s += i + 1
+				}
+			}
 			if _, err := netip.ParseAddr(text[s:e]); err != nil {
+				return -1, -1
+			}
+			after, _ := utf8.DecodeRuneInString(text[e:])
+			// IPv6 matches that touch a word are not addresses, for example the d:: in std::vector
+			if strings.Contains(text[s:e], ":") && (continues_word(text, s, e) || is_identifier_char(after)) {
 				return -1, -1
 			}
 			return s, e
@@ -428,8 +461,8 @@ func functions_for(opts *Options) (pattern string, post_processors []PostProcess
 		pattern = (
 		// IPv4 with no validation
 		`((?:\d{1,3}\.){3}\d{1,3}` + "|" +
-			// IPv6 with no validation
-			`(?:[a-fA-F0-9]{0,4}:){2,7}[a-fA-F0-9]{0,4})`)
+			// IPv6 with no validation, optionally ending in an IPv4 address
+			`(?:[a-fA-F0-9]{0,4}:){2,7}(?:(?:\d{1,3}\.){3}\d{1,3}|[a-fA-F0-9]{0,4}))`)
 		post_processors = append(post_processors, PostProcessorMap()["ip"])
 	default:
 		pattern = opts.Regex

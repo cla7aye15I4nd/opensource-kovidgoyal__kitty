@@ -145,7 +145,9 @@ func TestDomainRestore(t *testing.T) {
 	if err := c.Request("resize", ResizeArgs{Uid: running, Size: WindowSize{Columns: 30, Lines: 7}}, nil); err != nil {
 		t.Fatal(err)
 	}
-	ended, econn := c.run("echo final; read x; exit 7", args)
+	// The unfinished upload of a frame to the screen that is not in use can
+	// only be restored with private commands
+	ended, econn := c.run(`printf '\033_Ga=t,f=24,s=1,v=1,i=1,q=2;AAAA\033\\\033_Ga=f,i=1,f=24,s=1,v=1,m=1,q=2;AA\033\\\033[?1049h'; echo final; read x; exit 7`, args)
 	read_until(t, econn, "final")
 	if err := c.Request("detach", WindowArgs{ended}, nil); err != nil {
 		t.Fatal(err)
@@ -181,6 +183,8 @@ func TestDomainRestore(t *testing.T) {
 		t.Fatal(err)
 	}
 	restored := new_daemon(d.address, nil)
+	// the screens are used here without locking them
+	restored.compressor.delay = time.Hour
 	if err = restored.restore(state); err != nil {
 		t.Fatal(err)
 	}
@@ -209,8 +213,13 @@ func TestDomainRestore(t *testing.T) {
 		if (uid == running) != (a.rc_socket != nil) {
 			t.Errorf("Unexpected socket for remote control: %v", a.rc_socket)
 		}
-		if x, y := a.screen.WriteState(), b.screen.WriteState(); x != y {
+		x, y := a.screen.WriteState(test_token), b.screen.WriteState(test_token)
+		// the handles are random
+		if x, y = without_handles(x), without_handles(y); x != y {
 			t.Errorf("The screen changed from: %#v to: %#v", x, y)
+		}
+		if uid == ended && !strings.Contains(x, private_command_start+test_token+"|c|") {
+			t.Errorf("There is no private command in the state: %#v", x)
 		}
 		// only the line endings differ for a screen that was resized
 		text := func(w *window) string {
@@ -228,6 +237,12 @@ func TestDomainRestore(t *testing.T) {
 		if a.size != b.size || a.pid != b.pid || a.ended != b.ended || a.initial_termios != b.initial_termios ||
 			a.current_exit_status() != b.current_exit_status() || !reflect.DeepEqual(a.args, b.args) {
 			t.Errorf("The window changed from: %+v to: %+v", a.args, b.args)
+		}
+		// after restoring, the output of programs cannot use private commands.
+		// CAN ends the unfinished escape code.
+		b.parse([]byte("\x18" + private_command_start + restore_image_command_token + "|b0000000000000000|s=1,v=1,i=7,f=24" + string_terminator))
+		if strings.Contains(b.screen.WriteState(test_token), "i=7") {
+			t.Error("The token used for restoring is still accepted")
 		}
 		a.mu.Unlock()
 	}
@@ -293,7 +308,7 @@ func TestDomainStateCompatibility(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if w.pid != 12345 || !strings.Contains(w.screen.WriteState(), "hello") || string(w.unwritten) != "x" || w.group.name != "default" || len(w.group.layouts) != 1 ||
+		if w.pid != 12345 || !strings.Contains(w.screen.WriteState(test_token), "hello") || string(w.unwritten) != "x" || w.group.name != "default" || len(w.group.layouts) != 1 ||
 			*w.host.terminal.Colors["1"] != 255 || w.args.Argv[0] != "sh" || w.has_ended() {
 			t.Fatalf("Unexpected window: %+v", w)
 		}
