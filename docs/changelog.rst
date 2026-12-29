@@ -153,6 +153,10 @@ Detailed list of changes
 
 .. rubric:: More new features
 
+- Set :opt:`multi_key_hint_delay` to see the possible next keys when pausing
+  in a multi-key shortcut. With hints enabled, an unbound :kbd:`Esc` cancels
+  the shortcut even before the hints appear (:iss:`4432`, inspired by :pull:`9331`)
+
 - Confirmations and questions are now translucent popups over the window
 
 - JPEG XL images, including animated ones
@@ -163,7 +167,8 @@ Detailed list of changes
 - Sessions: :ac:`move windows and tabs to another session <set_session>`
 
 - :doc:`Custom shaders </custom-shaders>`: draw progress bars, compile much
-  faster and use no CPU when idle if static
+  faster, use no CPU when idle if static, and tune the ``bloom`` shader, for
+  example to keep white text crisp
 
 - Faster, more accurate syntax highlighting in the diff, pager and choose-files
   kittens
@@ -172,6 +177,9 @@ Detailed list of changes
   (:iss:`9285`)
 
 - Lower latency and CPU use, smoother OS window resizing
+
+- :ac:`select_tab` and the other actions that show a list to choose from: Show
+  the list 100 ms sooner, by not starting Python for it
 
 - Remote control: :option:`kitten @ launch --capture-output` to get the output
   and exit code of a program
@@ -194,7 +202,8 @@ Detailed list of changes
   <open-url-protocol>`, :ref:`event serials <report_serials>`,
   :ref:`activation tokens <activation_tokens>`, :ref:`partial multi-cell
   characters <text_sizing_parts>`, :ref:`sprite sheets <graphics_sampling>`,
-  :ref:`verified file transmission <graphics_verified_files>`, Zstandard image
+  :ref:`verified transmission <graphics_verified_files>` of files and
+  :ref:`temporary files and shared memory <graphics_verified_tokens>`, Zstandard image
   compression and richer :doc:`drag and drop </dnd-protocol>`
 
 .. rubric:: Breaking changes
@@ -213,9 +222,6 @@ Detailed list of changes
 - :doc:`Open actions <open_actions>`: ``fragment_matches`` is now case sensitive
 
 - Escape codes longer than 256KB are now ignored (except OSC 52)
-
-- Graphics protocol: temporary files (``t=t``) are only read from temporary
-  directories and if their path contains :code:`tty-graphics-protocol`
 
 - Building needs new libraries: libzstd, libfribidi, libbrotlidec (not on
   macOS), shader-slang, a C++ compiler and Vulkan headers
@@ -261,6 +267,12 @@ Detailed list of changes
 - diff kitten: fix search, copying, rename detection, highlighting and symlinks
   (:pull:`11268`)
 
+- Fix overlapping :opt:`symbol_map` and :opt:`narrow_symbols` ranges sometimes
+  using an earlier rule or causing an error (:pull:`11278`)
+
+- Command palette: Count characters instead of bytes when matching typos in
+  non-ASCII words (:pull:`11274`)
+
 - choose-files kitten: match git's ignore rules, fix crashes and missing results
 
 - ssh kitten and shell integration: fix problems with user names containing
@@ -269,6 +281,12 @@ Detailed list of changes
 
 - Fix remote control commands, layout switching, desktop notifications and
   ``map`` with options
+
+- Fix color mapping for colors in OKLCH and CIE LAB formats to match the CSS
+  spec exactly, as documented
+
+- transfer kitten: Fix receiving hanging when a file is removed or cannot be
+  read after the transfer starts (:pull:`11279`)
 
 
 0.51.1 [2026-11-23]
@@ -722,6 +740,9 @@ Detailed list of changes
   being lost when hiding and showing windows, `kitty --os-window-tag`
   not setting the window tag and various drag and drop bugs (:iss:`10597`,
   :iss:`10602`, :iss:`10604`, :iss:`10759`, :pull:`10632`)
+
+- Grid layout: Fix resizing windows not working when there are many of them
+  and sometimes changing sizes by more than the requested amount (:pull:`11270`)
 
 - Linux: Fix momentum scrolling up or left, X11 wheel events from sources
   without smooth scrolling being ignored and various desktop notification

@@ -937,7 +937,31 @@ enum FORMATS { INDEXED = 8, INDEXED_ALPHA = 16, RGB = 24, RGBA = 32, PNG = 100 }
 
 static bool
 is_file_transmission(const unsigned char transmission_type) {
-    return transmission_type == 'f' || transmission_type == 'F' || transmission_type == 't' || transmission_type == 's';
+    switch (transmission_type) {
+        case 'f':
+        case 'F':
+        case 't':
+        case 'T':
+        case 's':
+        case 'S': return true;
+        default: return false;
+    }
+}
+
+static bool
+is_shm_transmission(const unsigned char transmission_type) {
+    return transmission_type == 's' || transmission_type == 'S';
+}
+
+static bool
+is_temp_file_transmission(const unsigned char transmission_type) {
+    return transmission_type == 't' || transmission_type == 'T';
+}
+
+// Whether the file or object starts with a token that the program has to send
+static bool
+has_token(const unsigned char transmission_type) {
+    return transmission_type == 'T' || transmission_type == 'S';
 }
 
 // Whether errors that depend on the data must be reported with the generic image
@@ -1048,7 +1072,7 @@ open_shm_for_reading(const char *name) {
 }
 
 // The size of the metadata, size:mtime:ctime:file_id: at the start of the payload
-// of t=F, after which comes the path. Zero if the payload does not have it.
+// of t=F, after which come the system id and the path. Zero if the payload does not have it.
 static size_t
 file_metadata_size(const char *payload) {
     const char *p = payload;
@@ -1056,6 +1080,32 @@ file_metadata_size(const char *payload) {
         if (!(p = strchr(p, ':'))) return 0;
     }
     return p - payload;
+}
+
+// The size of a system id, a hex encoded SHA-256 HMAC, see system_id() in machine_id.py
+#define SYSTEM_ID_SIZE 64u
+
+// Whether payload starts with the system id of this computer, followed by a
+// colon. False if this computer does not have one. The time taken does not
+// depend on how much of it matches.
+static bool
+system_id_matches(const char *payload) {
+    static char expected[SYSTEM_ID_SIZE + 1] = {0};
+    if (!expected[0]) {
+        RAII_PyObject(module, PyImport_ImportModule("kitty.machine_id"));
+        RAII_PyObject(ret, module ? PyObject_CallMethod(module, "system_id", NULL) : NULL);
+        const char *sid = ret ? PyUnicode_AsUTF8(ret) : NULL;
+        if (!sid) {
+            PyErr_Print();
+            return false;
+        }
+        if (strlen(sid) != SYSTEM_ID_SIZE) return false;
+        memcpy(expected, sid, SYSTEM_ID_SIZE);
+    }
+    if (strnlen(payload, SYSTEM_ID_SIZE + 1) <= SYSTEM_ID_SIZE || payload[SYSTEM_ID_SIZE] != ':') return false;
+    uint8_t difference = 0;
+    for (size_t i = 0; i < SYSTEM_ID_SIZE; i++) difference |= (uint8_t)(payload[i] ^ expected[i]);
+    return difference == 0;
 }
 
 static bool
@@ -1083,6 +1133,66 @@ file_metadata_matches(const struct stat *s, const char *metadata, size_t metadat
     return n > 0 && (size_t)n == metadata_sz && memcmp(expected, metadata, metadata_sz) == 0;
 }
 
+// The files of t=T and the shared memory objects of t=S start with a header of
+// this, padded with NUL bytes to TOKEN_MARKER_SIZE, followed by the token. The
+// data comes after it, at a multiple of 64 bytes.
+#define TOKEN_MARKER "tty-graphics-protocol"
+#define TOKEN_MARKER_SIZE 48u
+#define TOKEN_SIZE 16u
+#define TOKEN_HEADER_SIZE (TOKEN_MARKER_SIZE + TOKEN_SIZE)
+
+// The size of the token: at the start of the payload of t=T and t=S, after which
+// comes the path or name. Zero if the payload does not have it. Writes the header
+// that the file or object must start with to header.
+static size_t
+token_prefix_size(const char *payload, uint8_t header[TOKEN_HEADER_SIZE]) {
+    memset(header, 0, TOKEN_HEADER_SIZE);
+    memcpy(header, TOKEN_MARKER, sizeof(TOKEN_MARKER) - 1);
+    for (size_t i = 0; i < 2 * TOKEN_SIZE; i++) {
+        const char c = payload[i];
+        uint8_t nibble;
+        if ('0' <= c && c <= '9') nibble = c - '0';
+        else if ('a' <= c && c <= 'f') nibble = c - 'a' + 10;
+        else return 0;
+        uint8_t *dest = header + TOKEN_MARKER_SIZE + i / 2;
+        *dest = i & 1 ? *dest | nibble : nibble << 4;
+    }
+    return payload[2 * TOKEN_SIZE] == ':' ? 2 * TOKEN_SIZE + 1 : 0;
+}
+
+// Whether the open file or shared memory object starts with header. Nothing else
+// in it is read. The time taken does not depend on how much of the header matches.
+static bool
+token_header_matches(int fd, const uint8_t header[TOKEN_HEADER_SIZE], bool is_shm) {
+    struct stat s;
+    if (fstat(fd, &s) != 0 || s.st_size < (off_t)TOKEN_HEADER_SIZE) return false;
+    uint8_t actual[TOKEN_HEADER_SIZE];
+#ifdef __APPLE__
+    // shm objects cannot be read() from and do not report as regular files
+    if (is_shm) {
+        void *addr = mmap(0, TOKEN_HEADER_SIZE, PROT_READ, MAP_SHARED, fd, 0);
+        if (addr == MAP_FAILED) return false;
+        memcpy(actual, addr, TOKEN_HEADER_SIZE);
+        munmap(addr, TOKEN_HEADER_SIZE);
+    } else
+#else
+    (void)is_shm;
+#endif
+    {
+        if (!S_ISREG(s.st_mode)) return false;
+        size_t done = 0;
+        while (done < TOKEN_HEADER_SIZE) {
+            ssize_t n = pread(fd, actual + done, TOKEN_HEADER_SIZE - done, done);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) return false;
+            done += n;
+        }
+    }
+    uint8_t difference = 0;
+    for (size_t i = 0; i < TOKEN_HEADER_SIZE; i++) difference |= actual[i] ^ header[i];
+    return difference == 0;
+}
+
 // Read image data from a file or a POSIX shared memory object. The fd is
 // closed on all code paths, not just the successful one, otherwise a client
 // can exhaust the process wide file descriptor limit, taking down the entire
@@ -1095,12 +1205,13 @@ load_image_data_from_file(
     const char *fname,
     const char *metadata,
     const size_t metadata_sz,
+    const uint8_t *token_header,
     const size_t max_to_read,
-    bool *was_opened) {
-    const bool is_shm = transmission_type == 's';
+    bool *may_remove) {
+    const bool is_shm = is_shm_transmission(transmission_type);
     struct stat s;
     int fd;
-    *was_opened = false;
+    *may_remove = false;
     if (is_shm) {
         // Names without a leading slash are allowed, as, for example, macOS
         // sandboxed applications can only use names of the form group-id/name
@@ -1120,14 +1231,16 @@ load_image_data_from_file(
             FAIL_IMAGE_FILE("Refusing to read image file: %s as its metadata does not match", fname);
             return false;
         }
-        if (transmission_type == 't') fd = open_temp_image_file(fname);
+        if (is_temp_file_transmission(transmission_type)) fd = open_temp_image_file(fname);
         else fd = safe_open(fname, O_CLOEXEC | O_RDONLY | O_NONBLOCK, 0); // O_NONBLOCK so that opening a FIFO pipe does not block
     }
     if (fd == -1) {
         FAIL_IMAGE_FILE("Failed to open file for graphics transmission: %s with error: [%d] %s", fname, errno, strerror(errno));
         return false;
     }
-    *was_opened = true;
+    // Without proof that the program has access to them, temporary files and
+    // shared memory objects are removed even if nothing else succeeds
+    *may_remove = transmission_type == 't' || transmission_type == 's';
     bool ok;
     // Check again now that the file is open, since fname could have been
     // pointed at a different file in between the check above and the open().
@@ -1137,7 +1250,15 @@ load_image_data_from_file(
     } else if (transmission_type == 'F' && (fstat(fd, &s) != 0 || !file_metadata_matches(&s, metadata, metadata_sz))) {
         FAIL_IMAGE_FILE("Refusing to read image file: %s as its metadata does not match", fname);
         ok = false;
-    } else ok = read_img_file(self, fd, g->data_sz, g->data_offset, max_to_read, is_shm);
+    } else if (has_token(transmission_type) && !token_header_matches(fd, token_header, is_shm)) {
+        FAIL_IMAGE_FILE("Refusing to read: %s as its token does not match", fname);
+        ok = false;
+    } else {
+        *may_remove = true;
+        // the offset is from the end of the header
+        const off_t offset = (off_t)g->data_offset + (has_token(transmission_type) ? TOKEN_HEADER_SIZE : 0);
+        ok = read_img_file(self, fd, g->data_sz, offset, max_to_read, is_shm);
+    }
     safe_close(fd, __FILE__, __LINE__);
     return ok;
 }
@@ -1145,7 +1266,7 @@ load_image_data_from_file(
 static Image *
 load_image_data(
     GraphicsManager *self, Image *img, const GraphicsCommand *g, const unsigned char transmission_type, const uint32_t data_fmt, const uint8_t *payload) {
-    static char fname[2056] = {0};
+    static char fname[2056 + SYSTEM_ID_SIZE] = {0}; // the name of t=F comes after a system id
     LoadData *load_data = &self->currently_loading;
 
     switch (transmission_type) {
@@ -1183,7 +1304,9 @@ load_image_data(
         case 'f': // file
         case 'F': // verified file
         case 't': // temporary file
+        case 'T': // verified temporary file
         case 's': // POSIX shared memory
+        case 'S': // verified POSIX shared memory
         {
             if (g->payload_sz > 2048) ABRT("EINVAL", "Filename too long");
             snprintf(fname, sizeof(fname) / sizeof(fname[0]), "%.*s", (int)g->payload_sz, payload);
@@ -1191,20 +1314,36 @@ load_image_data(
             // compressed) payload is needed, otherwise reading more than the
             // expected number of bytes is pointless.
             const size_t max_to_read = (g->compressed || data_fmt == PNG) ? MAX_DATA_SZ : load_data->data_sz;
-            bool was_opened = false, ok = false;
-            const size_t metadata_sz = transmission_type == 'F' ? file_metadata_size(fname) : 0;
-            if (transmission_type == 'F' && !metadata_sz) {
-                FAIL_IMAGE_FILE("Refusing to read image file as its metadata is missing: %s", fname);
-            } else ok = load_image_data_from_file(self, g, transmission_type, fname + metadata_sz, fname, metadata_sz, max_to_read, &was_opened);
-            // Client created temporary files and shared memory objects that
-            // were successfully opened are removed even when loading fails,
-            // so that they are not left behind to accumulate.
-            if (was_opened) {
-                if (transmission_type == 't' && strstr(fname, "tty-graphics-protocol") != NULL) {
+            bool may_remove = false, ok = false;
+            // The verified mediums have proof of access before the name
+            uint8_t token_header[TOKEN_HEADER_SIZE];
+            const size_t prefix_sz = transmission_type == 'F'       ? file_metadata_size(fname)
+                                     : has_token(transmission_type) ? token_prefix_size(fname, token_header)
+                                                                    : 0;
+            const char *name = fname + prefix_sz + (transmission_type == 'F' && prefix_sz ? SYSTEM_ID_SIZE + 1 : 0);
+            // A name cannot contain NUL bytes, which would otherwise truncate it
+            if (memchr(payload, 0, g->payload_sz)) {
+                FAIL_IMAGE_FILE("Refusing to read image file as its name has a NUL byte: %s", fname);
+            } else if (!prefix_sz && (transmission_type == 'F' || has_token(transmission_type))) {
+                FAIL_IMAGE_FILE("Refusing to read image file as the proof of access to it is missing");
+            } else if (transmission_type == 'F' && !system_id_matches(fname + prefix_sz)) {
+                // Checked before anything is done with the file, so that
+                // programs on other computers cannot find out anything about it,
+                // even if they know its metadata, for example, because it is
+                // from a disk image. name is not valid in this case.
+                FAIL_IMAGE_FILE("Refusing to read image file as the system id does not match, the program is probably running on another computer");
+            } else {
+                ok = load_image_data_from_file(self, g, transmission_type, name, fname, prefix_sz, token_header, max_to_read, &may_remove);
+            }
+            // Client created temporary files and shared memory objects are
+            // removed even when loading fails, so that they are not left
+            // behind to accumulate. See load_image_data_from_file() for when.
+            if (may_remove) {
+                if (is_temp_file_transmission(transmission_type) && strstr(name, "tty-graphics-protocol") != NULL) {
                     if (global_state.boss) {
-                        call_boss(safe_delete_temp_file, "s", fname);
-                    } else delete_temp_image_file(fname);
-                } else if (transmission_type == 's') shm_unlink(fname);
+                        call_boss(safe_delete_temp_file, "s", name);
+                    } else delete_temp_image_file(name);
+                } else if (is_shm_transmission(transmission_type)) shm_unlink(name);
             }
             load_data->loading_completed_successfully = ok;
             if (!ok) { // the error response has already been set
