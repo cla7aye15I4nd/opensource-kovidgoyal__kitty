@@ -106,11 +106,11 @@ func state_dump(s *Screen) string {
 			fmt.Fprintf(&b, "image %d %d %dx%d frames: %d %d %d %d\n", img.client_id, img.client_number, img.width, img.height,
 				len(img.extra_frames)+1, img.current_frame_index, img.animation_state, img.max_loops)
 			d, f := gm.frame_pixels(img, &img.root_frame)
-			fmt.Fprintf(&b, "  root %d %d %x\n", img.root_frame.gap, f, d)
+			fmt.Fprintf(&b, "  root %d %d %x transient: %v\n", img.root_frame.gap, f, d, img.root_frame.transient)
 			for i := range img.extra_frames {
 				d, f := gm.frame_pixels(img, &img.extra_frames[i])
 				x := img.extra_frames[i]
-				fmt.Fprintf(&b, "  frame %d %d %x stored: %d,%d %dx%d base: %d\n", x.gap, f, d, x.x, x.y, x.width, x.height,
+				fmt.Fprintf(&b, "  frame %d %d %x stored: %d,%d %dx%d transient: %v base: %d\n", x.gap, f, d, x.x, x.y, x.width, x.height, x.transient,
 					slices.IndexFunc(img.extra_frames, func(y graphics_frame) bool { return y.id == x.base_frame_id }))
 			}
 			for _, r := range img.refs {
@@ -651,9 +651,9 @@ func TestWriteStateMidStream(t *testing.T) {
 		// an image with a number sent in chunks, whose reply has its id and number
 		"\x1b_Ga=T,f=24,s=2,v=1,I=7,m=1;" + base64.StdEncoding.EncodeToString([]byte{1, 2, 3}) + "\x1b\\x\x1b_Gm=0;" + base64.StdEncoding.EncodeToString([]byte{4, 5, 6}) + "\x1b\\y",
 		// an image sent in chunks, with a catch up between them
-		// a chunked query, which is replied to, and one that fails, with F=1
+		// a chunked query, which is replied to, and one that fails, with file data
 		"\x1b_Ga=q,f=24,s=2,v=1,i=7,m=1;AQID\x1b\\x\x1b_Gm=0;BAUG\x1b\\y",
-		"\x1b_Ga=q,f=100,i=7,F=1,m=1;" + base64.StdEncoding.EncodeToString([]byte("not a")) + "\x1b\\x\x1b_Gm=0;" + base64.StdEncoding.EncodeToString([]byte(" PNG")) + "\x1b\\y",
+		"\x1bP@kitty-image|f0123456789abcdef|a=q,f=100,i=7,m=1;" + base64.StdEncoding.EncodeToString([]byte("not a")) + "\x1b\\x\x1bP@kitty-image|F0123456789abcdef|m=0;" + base64.StdEncoding.EncodeToString([]byte(" PNG")) + "\x1b\\y",
 		"\x1b_Ga=T,f=24,s=2,v=1,i=7,q=2,m=1;" + base64.StdEncoding.EncodeToString([]byte{1, 2, 3}) + "\x1b\\x\x1b_Gm=0;" + base64.StdEncoding.EncodeToString([]byte{4, 5, 6}) + "\x1b\\y",
 	} {
 		for i := range 2 * (len(input) + 1) {

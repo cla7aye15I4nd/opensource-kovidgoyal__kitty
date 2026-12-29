@@ -233,6 +233,7 @@ free_all_images(GraphicsManager *self) {
 static void
 dealloc(GraphicsManager *self) {
     free_all_images(self);
+    free_load_data(&self->private_loading);
     free(self->render_data.item);
     free(self->read_reply.buf);
     Py_CLEAR(self->disk_cache);
@@ -450,6 +451,7 @@ grman_copy_images_for_pager(GraphicsManager *self, GraphicsManager *dest, bool o
         clone->internal_id = next_id(&dest->image_id_counter);
         clone->client_id = client_id;
         clone->pager_id = 0;
+        clone->handle = 0;
         clone->client_number = 0;
         clone->ref_id_counter = 0;
         clone->is_drawn = false;
@@ -939,10 +941,11 @@ is_file_transmission(const unsigned char transmission_type) {
 }
 
 // Whether errors that depend on the data must be reported with the generic image
-// file error: it was read from a file, by kitty or, with F=1, by the program.
+// file error: it was read from a file, by kitty or by the daemon of a domain,
+// which sends it with the f private command.
 static bool
 hides_data_errors(const GraphicsCommand *g) {
-    return is_file_transmission(g->transmission_type) || g->from_file;
+    return is_file_transmission(g->transmission_type) || g->handle_verb == 'f';
 }
 
 // Ask the boss if path is allowed to be read. This is deliberately based on
@@ -1147,6 +1150,13 @@ load_image_data(
 
     switch (transmission_type) {
         case 'd': // direct
+            if (g->handle_verb == 'b') {
+                // initialize_load_data() allocated all of it, zeroed
+                load_data->buf_used = load_data->data_sz;
+                load_data->loading_completed_successfully = true;
+                load_data->loading_for = (const ImageAndFrame){0};
+                break;
+            }
             if (load_data->buf_capacity - load_data->buf_used < g->payload_sz) {
                 if (load_data->buf_used + g->payload_sz > MAX_DATA_SZ || data_fmt != PNG) {
                     if (hides_data_errors(g)) {
@@ -1327,7 +1337,8 @@ initialize_load_data(
     self->currently_loading.loading_for.frame_id = frame_id;
     if (transmission_type == 'd') {
         self->currently_loading.buf_capacity = self->currently_loading.data_sz + (g->compressed ? 1024 : 10); // compression header
-        self->currently_loading.buf = malloc(self->currently_loading.buf_capacity);
+        // Blank data is only read, so as calloc() it takes no memory for large images
+        self->currently_loading.buf = g->handle_verb == 'b' ? calloc(1, self->currently_loading.buf_capacity) : malloc(self->currently_loading.buf_capacity);
         self->currently_loading.buf_used = 0;
         if (self->currently_loading.buf == NULL) {
             self->currently_loading.buf_capacity = 0;
@@ -1373,7 +1384,8 @@ handle_add_command(GraphicsManager *self, const GraphicsCommand *g, const uint8_
     Image *img = NULL;
     unsigned char tt = g->transmission_type ? g->transmission_type : 'd';
     uint32_t fmt = g->format ? g->format : RGBA;
-    if (tt == 'd' && self->currently_loading.loading_for.image_id) init_img = false;
+    // the f private command starts a transmission, as that of a file does
+    if (tt == 'd' && g->handle_verb != 'f' && self->currently_loading.loading_for.image_id) init_img = false;
     if (init_img) {
         self->currently_loading.loading_for = (const ImageAndFrame){0};
         if (g->data_width > MAX_IMAGE_DIMENSION || g->data_height > MAX_IMAGE_DIMENSION)
@@ -1384,6 +1396,8 @@ handle_add_command(GraphicsManager *self, const GraphicsCommand *g, const uint8_
         static uint64_t data_id_counter = 0;
         img->data_id = ++data_id_counter;
         if (existing) {
+            // data sent for the handle is for what is being replaced
+            img->handle = 0;
             free_image_resources(self, img);
             img->texture = new_texture_ref();
             img->root_frame_data_loaded = false;
@@ -1448,7 +1462,9 @@ handle_add_command(GraphicsManager *self, const GraphicsCommand *g, const uint8_
         if (!is_query) {
             // Upload before caching, the cache takes ownership of the data
             upload_to_gpu(self, img, img->root_frame.is_opaque, img->root_frame.is_4byte_aligned, self->currently_loading.data);
-            if (!add_load_data_to_cache(self, img, img->root_frame.id, img->root_frame.transient)) {
+            // A blank frame is not written to disk, as it is replaced soon by
+            // its data, which is cached as usual
+            if (!add_load_data_to_cache(self, img, img->root_frame.id, img->root_frame.transient || g->handle_verb == 'b')) {
                 if (PyErr_Occurred()) PyErr_Print();
                 ABRT("ENOSPC", "Failed to store image data in cache");
             }
@@ -1471,7 +1487,7 @@ supported_keys_for_query(const GraphicsCommand *g) {
     size_t pos = 0;
     buf[0] = 0;
     const unsigned char action = g->report_supported;
-    if (!action || !strchr("tTqpdfacru", action)) return buf;
+    if (!action || !strchr("tTqpdfacr", action)) return buf;
 #define print(fmt, ...) \
     if (sizeof(buf) - 1 > pos) pos += snprintf(buf + pos, sizeof(buf) - pos, fmt, __VA_ARGS__)
 #define ECHO_FLAG(key, attr) \
@@ -1483,7 +1499,6 @@ supported_keys_for_query(const GraphicsCommand *g) {
 #define ECHO_ONE(key, attr) \
     if (g->attr == 1) print(",%c=%u", key, 1u)
     print(",e=%c", action);
-    if ((g->screen_buffer == 1 || g->screen_buffer == 2) && strchr("fau", action)) print(",b=%u", g->screen_buffer);
     switch (action) {
         case 't':
         case 'T':
@@ -1498,7 +1513,6 @@ supported_keys_for_query(const GraphicsCommand *g) {
             ECHO_UINT('S', data_sz);
             ECHO_UINT('O', data_offset);
             if (g->usage_hints && !(g->usage_hints & ~GRAPHICS_USAGE_HINT_TRANSIENT)) print(",N=%u", g->usage_hints);
-            ECHO_ONE('F', from_file);
             if (action == 'f') {
                 ECHO_UINT('x', x_offset);
                 ECHO_UINT('y', y_offset);
@@ -2661,7 +2675,7 @@ static Image *
 handle_animation_frame_load_command(GraphicsManager *self, GraphicsCommand *g, Image *img, const uint8_t *payload, bool *is_dirty) {
     uint32_t fmt = g->format ? g->format : RGBA;
     unsigned char tt = g->transmission_type ? g->transmission_type : 'd';
-    const bool is_chunked_continuation = tt == 'd' && self->currently_loading.loading_for.image_id == img->internal_id;
+    const bool is_chunked_continuation = tt == 'd' && g->handle_verb != 'f' && self->currently_loading.loading_for.image_id == img->internal_id;
     if (is_chunked_continuation) {
         INIT_CHUNKED_LOAD; // g now points to the command that started the chunked load
     }
@@ -3008,15 +3022,12 @@ cfd_free(CoalescedFrameData *p) {
     p->buf = NULL;
 }
 
-// The a=u command. The image becomes one that was transmitted without an id or
-// number: no command can refer to it, and it is freed once it has no placements.
+// The image becomes one that was transmitted without an id or number: no
+// command can refer to it, and it is freed once it has no placements.
 static void
-handle_remove_id_command(GraphicsManager *self, bool *is_dirty, Image *img) {
+remove_image_id(GraphicsManager *self, bool *is_dirty, Image *img) {
     // Unicode placeholders find their images by id
-    iter_refs(img) if (i.data->val->is_virtual_ref) {
-        set_command_failed_response("EINVAL", "Cannot remove the id of an image that has virtual placements");
-        return;
-    }
+    iter_refs(img) if (i.data->val->is_virtual_ref) return;
     // the rest of an upload cannot refer to the image
     if (self->currently_loading.loading_for.image_id == img->internal_id) free_load_data(&self->currently_loading);
     for (ref_map_itr ri = vt_first(&img->refs_by_internal_id); !vt_is_end(ri);) {
@@ -3952,6 +3963,13 @@ grman_handle_command(GraphicsManager *self, const GraphicsCommand *g, const uint
     command_response[0] = 0;
     self->context_made_current_for_this_command = false;
 
+    if (g->handle_verb == 'F') {
+        // More of the data of a file, which must not become part of anything
+        // else, for example, when the command that started it failed
+        const GraphicsCommand *start = &self->currently_loading.start_command;
+        if (!self->currently_loading.loading_for.image_id || start->handle_verb != 'f' || start->image_handle != g->image_handle) return NULL;
+    }
+
     if (g->id && g->image_number) {
         set_command_failed_response("EINVAL", "Must not specify both image id and image number");
         return finish_command_response(g, false);
@@ -3963,13 +3981,6 @@ grman_handle_command(GraphicsManager *self, const GraphicsCommand *g, const uint
         // load was started by an a=f command, route it to the frame load
         // handler rather than the add handler
         action = 'f';
-    }
-    // b= chooses the screen whose images the command acts on, see
-    // screen_handle_graphics_command(). Only commands that change existing
-    // images, without using the cursor, can use it.
-    if (g->screen_buffer && !(action == 'q' && g->report_supported) && (g->screen_buffer > 2 || !action || !strchr("fau", action))) {
-        set_command_failed_response("EINVAL", "The b key must be 1 or 2 and can only be used with the f, a and u actions");
-        return finish_command_response(g, false);
     }
     switch (action) {
         case 0:
@@ -4079,26 +4090,155 @@ grman_handle_command(GraphicsManager *self, const GraphicsCommand *g, const uint
             }
             break;
         case 'r': ret = handle_read_command(self, g, payload); break;
-        case 'u': {
-            if (!g->id && !g->image_number) {
-                REPORT_ERROR("Remove image id command without image id or number");
-                break;
-            }
-            Image *uimg = g->id ? img_by_client_id(self, g->id) : img_by_client_number(self, g->image_number);
-            GraphicsCommand rg = *g;
-            if (!uimg) set_command_failed_response("ENOENT", "No image with id: %u and number: %u", g->id, g->image_number);
-            else {
-                rg.id = uimg->client_id; // the reply has the id the image had
-                handle_remove_id_command(self, is_dirty, uimg);
-            }
-            ret = finish_command_response(&rg, true);
-            break;
-        }
         default: REPORT_ERROR("Unknown graphics command action: %c", g->action); break;
     }
     return ret;
 }
 
+
+static Image *
+img_by_handle(const GraphicsManager *self, uint64_t handle) {
+    if (!handle) return NULL;
+    iter_images((GraphicsManager *)self) {
+        Image *img = i.data->val;
+        if (img->handle == handle) return img;
+    }
+    return NULL;
+}
+
+bool
+grman_has_handle(const GraphicsManager *self, uint64_t handle) {
+    return img_by_handle(self, handle) != NULL;
+}
+
+// Replace the data of the frame r, and where it is drawn, as if it had been
+// added with these keys. Unlike an edit, the frame can stay drawn over another
+// one, and nothing is composed. There is no need for the other frames to have
+// their data yet.
+static void
+handle_replace_frame_command(GraphicsManager *self, const GraphicsCommand *g, Image *img, const uint8_t *payload, bool *is_dirty) {
+    uint32_t fmt = g->format ? g->format : RGBA;
+    unsigned char tt = 'd';
+    const bool is_chunked_continuation = self->currently_loading.loading_for.image_id == img->internal_id;
+    if (is_chunked_continuation) { INIT_CHUNKED_LOAD; }
+    if (img->indexed_px_sz || fmt == INDEXED || fmt == INDEXED_ALPHA) return;
+    if (!is_chunked_continuation) {
+        self->currently_loading.loading_for = (const ImageAndFrame){0};
+        if (g->data_width > MAX_IMAGE_DIMENSION || g->data_height > MAX_IMAGE_DIMENSION || !frame_for_number(img, g->frame_number)) return;
+        if (!initialize_load_data(self, g, img, tt, fmt, g->frame_number - 1)) return;
+    }
+    LoadData *load_data = &self->currently_loading;
+    img = load_image_data(self, img, g, tt, fmt, payload);
+    if (!img || !load_data->loading_completed_successfully) return;
+    load_data->loading_for = (const ImageAndFrame){0};
+    img = process_image_data(self, img, g, fmt);
+    if (!img || !load_data->loading_completed_successfully) return;
+    const size_t bytes_per_pixel = load_data->is_opaque ? 3 : 4;
+    if (load_data->data_sz < bytes_per_pixel * load_data->width * load_data->height) return;
+    if (load_data->width > img->width || load_data->height > img->height) return;
+    Frame *frame = frame_for_number(img, g->frame_number), *base = NULL;
+    if (!frame) return;
+    if (g->other_frame_number && (!(base = frame_for_number(img, g->other_frame_number)) || base == frame)) return;
+    // the first frame is the whole image
+    if (frame == &img->root_frame && (base || load_data->width != img->width || load_data->height != img->height)) return;
+    frame->width = load_data->width;
+    frame->height = load_data->height;
+    frame->x = g->x_offset;
+    frame->y = g->y_offset;
+    frame->is_4byte_aligned = load_data->is_4byte_aligned;
+    frame->is_opaque = load_data->is_opaque;
+    frame->alpha_blend = g->blend_mode != 1 && !load_data->is_opaque;
+    frame->bgcolor = g->bgcolor;
+    frame->base_frame_id = base ? base->id : 0;
+    if (!add_load_data_to_cache(self, img, frame->id, frame->transient)) {
+        if (PyErr_Occurred()) PyErr_Print();
+        return;
+    }
+    // show it, if the current frame is drawn with it
+    const Frame *f = current_frame(img);
+    for (unsigned depth = 0; f && depth <= 32; depth++) {
+        if (f->id == frame->id) {
+            update_current_frame(self, img, NULL);
+            *is_dirty = true;
+            break;
+        }
+        f = f->base_frame_id ? frame_for_id(img, f->base_frame_id) : NULL;
+    }
+}
+
+// Private commands, which the daemon of a domain uses to restore the images of a
+// screen, see tools/vt/screen_state.go. They refer to images by random handles,
+// which programs cannot guess, have no replies and only direct transmission.
+// The exceptions are the verbs f and F, see screen_handle_graphics_command(),
+// with which the daemon sends the data of files that programs refer to. These are
+// commands of the program, with replies, whose errors must not tell it about the
+// contents of the file. f is the first chunk and F the next ones, which are
+// ignored unless the transmission they continue is that of the f with the same,
+// random, handle.
+// The other verbs are:
+//   n: give the image with the id i the handle
+//   u: as n, and remove the id and number of the image, the handle can be zero
+//   s: replace the data of a frame of the image, see handle_replace_frame_command()
+//   r: run the a=f or a=a command on the image with the handle
+//   c: as r for a=f, but as a transmission of the program, which its next
+//      chunks, sent without the handle, finish
+//   d: forget the handle
+//   b: as a=t, without data, for an image that is transparent, or black with
+//      f=24, until its data is sent. The handle is zero.
+void
+grman_handle_private_command(GraphicsManager *self, const GraphicsCommand *g, const uint8_t *payload, bool *is_dirty) {
+    command_response[0] = 0;
+    self->context_made_current_for_this_command = false;
+    if (g->handle_verb == 'n' || g->handle_verb == 'u') {
+        Image *img = g->id ? img_by_client_id(self, g->id) : NULL;
+        if (!img) return;
+        img->handle = g->image_handle;
+        if (g->handle_verb == 'u') remove_image_id(self, is_dirty, img);
+        return;
+    }
+    if (g->handle_verb == 'b') {
+        if ((g->action && g->action != 't') || (g->transmission_type && g->transmission_type != 'd') || (g->format != RGB && g->format != RGBA) ||
+            g->compressed || g->more || !g->data_width || !g->data_height)
+            return;
+        // apart from the transmissions of programs and of other private commands
+        const LoadData saved = self->currently_loading;
+        self->currently_loading = (const LoadData){0};
+        Image *blank = handle_add_command(self, g, payload, is_dirty, g->id, false, saved.loading_for.image_id);
+        const id_type blank_id = blank ? blank->internal_id : 0;
+        free_load_data(&self->currently_loading);
+        self->currently_loading = saved;
+        if (self->used_storage > self->storage_limit) apply_storage_quota(self, self->storage_limit, blank_id);
+        return;
+    }
+    Image *img = img_by_handle(self, g->image_handle);
+    if (!img) return;
+    if (g->handle_verb == 'd') {
+        img->handle = 0;
+        return;
+    }
+    if (g->handle_verb == 's') {
+        if (g->transmission_type && g->transmission_type != 'd') return;
+        SWAP(self->currently_loading, self->private_loading);
+        handle_replace_frame_command(self, g, img, payload, is_dirty);
+        if (!self->currently_loading.loading_for.image_id) free_load_data(&self->currently_loading);
+        SWAP(self->currently_loading, self->private_loading);
+        return;
+    }
+    if (g->handle_verb != 'r' && g->handle_verb != 'c') return;
+    if (g->action == 'a') {
+        handle_animation_control_command(self, is_dirty, g, img);
+        return;
+    }
+    if (g->action != 'f' || (g->transmission_type && g->transmission_type != 'd')) return;
+    const bool is_private = g->handle_verb == 'r';
+    if (is_private) SWAP(self->currently_loading, self->private_loading);
+    GraphicsCommand ag = *g;
+    ag.handle_verb = 0;
+    ag.image_handle = 0;
+    handle_animation_frame_load_command(self, &ag, img, payload, is_dirty);
+    if (!self->currently_loading.loading_for.image_id) free_load_data(&self->currently_loading);
+    if (is_private) SWAP(self->currently_loading, self->private_loading);
+}
 
 // Boilerplate {{{
 static PyObject *

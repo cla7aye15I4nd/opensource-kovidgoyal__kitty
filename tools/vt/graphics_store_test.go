@@ -10,6 +10,8 @@ import (
 	"image"
 	"image/png"
 	"math/rand/v2"
+	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -345,8 +347,8 @@ func TestWriteStateFrames(t *testing.T) {
 	}
 }
 
-// Images whose ids were removed with a=u are restored, with temporary ids that
-// are removed again
+// Images whose ids were removed, as they are from those restored by WriteState(),
+// are restored, with temporary ids that are removed again
 func TestWriteStateRemovedIds(t *testing.T) {
 	px := func(width, height int, seed byte) string {
 		return base64.StdEncoding.EncodeToString(gradient_pixels(width, height, 3, seed))
@@ -354,7 +356,7 @@ func TestWriteStateRemovedIds(t *testing.T) {
 	image := func(id, width int, keys string) string {
 		return fmt.Sprintf("\x1b_Ga=T,f=24,i=%d,s=%d,v=20,C=1,q=2%s;%s\x1b\\", id, width, keys, px(width, 20, byte(id)))
 	}
-	remove := func(id int) string { return fmt.Sprintf("\x1b_Ga=u,i=%d,q=2\x1b\\", id) }
+	remove := func(id int) string { return fmt.Sprintf("\x1bP@kitty-image|u%016x|i=%d\x1b\\", 0, id) }
 	several_placements := image(1, 10, ",p=3") + "\x1b[2;5H\x1b_Ga=p,i=1,p=4,z=2,C=1,q=2\x1b\\" + remove(1)
 	animated := image(2, 11, "") + fmt.Sprintf("\x1b_Ga=f,i=2,f=24,s=11,v=20,z=50,q=2;%s\x1b\\", px(11, 20, 9)) +
 		"\x1b_Ga=a,i=2,s=3,v=3,c=2,q=2\x1b\\" + remove(2)
@@ -362,14 +364,21 @@ func TestWriteStateRemovedIds(t *testing.T) {
 	relative := image(3, 12, ",p=1") + "\x1b[3;1H\x1b_Ga=p,i=3,p=2,C=1,q=2\x1b\\" +
 		image(4, 13, ",P=3,Q=2,H=2,V=1") + remove(3) + remove(4)
 	single := image(5, 14, "") + remove(5)
+	// with the transient usage hint, on some or all of the frames
+	transient := image(6, 15, ",N=1") + image(7, 16, "") + image(8, 17, ",N=1") + remove(8) +
+		fmt.Sprintf("\x1b_Ga=f,i=6,f=24,s=15,v=20,q=2;%s\x1b\\\x1b_Ga=f,i=7,f=24,s=16,v=20,N=1,q=2;%s\x1b\\", px(15, 20, 1), px(16, 20, 2)) +
+		fmt.Sprintf("\x1b_Ga=f,i=7,f=24,s=16,v=20,q=2;%s\x1b\\", px(16, 20, 3))
 	for name, input := range map[string]string{
 		"several placements": several_placements,
 		"animation":          animated,
 		"relative":           relative,
 		"single placement":   single,
-		"alternate screen":   several_placements + "\x1b[?1049h" + animated,
-		"with named images":  image(4294967295, 10, "") + "\x1b[2;2H" + several_placements,
-		"scrolled off":       several_placements + strings.Repeat("\n", 20) + "text",
+		"transient":          transient,
+		// a frame drawn over another one that is made transient later
+		"made transient":    image(9, 15, "") + fmt.Sprintf("\x1b_Ga=f,i=9,f=24,s=2,v=2,c=1,q=2;%s\x1b\\\x1b_Ga=f,i=9,r=1,f=24,s=2,v=2,N=1,q=2;%s\x1b\\", px(2, 2, 1), px(2, 2, 2)),
+		"alternate screen":  several_placements + "\x1b[?1049h" + animated,
+		"with named images": image(4294967295, 10, "") + "\x1b[2;2H" + several_placements,
+		"scrolled off":      several_placements + strings.Repeat("\n", 20) + "text",
 	} {
 		if !check_state_round_trip(t, name, 20, 6, 10, input) {
 			t.Fatalf("%s: not checked", name)
@@ -407,6 +416,8 @@ func TestWriteStateDeferringImages(t *testing.T) {
 		"alternate screen": {input: scrolled + visible + alt, filled_order: []uint64{3, 2, 1}},
 		"unused alternate": {input: alt + "\x1b[?1049l\x1b[1;1H" + image(",i=5", 5) + "\x1b[6;1Hlast text", filled_order: []uint64{5, 3}},
 		"relative":         {input: relative, filled_order: []uint64{2, 4, 1}},
+		"transient": {input: image(",i=1,N=1", 1) + image(",i=2", 2) + "last text" + fmt.Sprintf("\x1b_Ga=f,i=1,f=32,s=%d,v=%d,q=2;%s\x1b\\", width, height, base64.StdEncoding.EncodeToString(pixels(3))) +
+			string(graphics_command_with_data(fmt.Sprintf("a=f,i=2,s=%d,v=%d,N=1,q=2", width, height), pixels(4))), filled_order: []uint64{1, 2}},
 	} {
 		if !check_state_round_trip(t, name, 20, 6, 10, c.input) {
 			t.Fatalf("%s: not checked", name)
@@ -418,7 +429,7 @@ func TestWriteStateDeferringImages(t *testing.T) {
 		t.Cleanup(s.Close)
 		s.CellWidth, s.CellHeight = 10, 20
 		NewParser(s).Parse([]byte(c.input))
-		state := s.WriteStateDeferringImages([]byte("\x1b]2;EXTRA\x1b\\"))
+		state := s.write_state(min_deferred_image_size, []byte("\x1b]2;EXTRA\x1b\\"))
 		previous := strings.Index(state, "EXTRA")
 		if text := strings.LastIndex(state, "last text"); text < 0 || previous < text {
 			t.Fatalf("%s: the extra data is not after the text", name)
@@ -433,6 +444,13 @@ func TestWriteStateDeferringImages(t *testing.T) {
 			}
 			previous = pos
 		}
+		// the handles are random, programs must not be able to guess them
+		handle := regexp.MustCompile(`@kitty-image\|s([0-9a-f]{16})`)
+		first := handle.FindStringSubmatch(state)
+		second := handle.FindStringSubmatch(s.write_state(min_deferred_image_size, nil))
+		if first == nil || second == nil || first[1] == second[1] {
+			t.Fatalf("%s: unexpected handles: %v %v", name, first, second)
+		}
 		b, err := NewScreen(20, 6, 10)
 		if err != nil {
 			t.Fatal(err)
@@ -442,6 +460,82 @@ func TestWriteStateDeferringImages(t *testing.T) {
 		parse_in_reads(NewParser(b), state)
 		if want, got := state_dump(s)+cells_dump(s), state_dump(b)+cells_dump(b); want != got {
 			t.Fatalf("%s: the state of the screen is not reproduced\nwant:\n%.3000s\ngot:\n%.3000s", name, want, got)
+		}
+		for _, img := range slices.Concat(b.main_grman.images, b.alt_grman.images) {
+			if img.handle != 0 {
+				t.Fatalf("%s: an image is left with a handle", name)
+			}
+		}
+	}
+}
+
+// The output of the program can be parsed between the data of images that is
+// filled later, including commands that use those images
+func TestWriteStateOutputBetweenImageData(t *testing.T) {
+	const width, height = 80, 60
+	noise := func(seed uint64) []byte {
+		ans := make([]byte, width*height*4)
+		r := rand.New(rand.NewPCG(seed, seed))
+		for i := range ans {
+			ans[i] = byte(r.Uint32())
+		}
+		return ans
+	}
+	image := func(keys string, seed uint64) string {
+		return string(graphics_command_with_data(fmt.Sprintf("%s,f=32,s=%d,v=%d,q=2", keys, width, height), noise(seed)))
+	}
+	input := image("a=T,i=1,C=1", 1) + image("a=f,i=1,z=50", 2) + image("a=f,i=1,z=60", 3) + "\x1b_Ga=a,i=1,s=3,q=2\x1b\\" +
+		image("a=T,i=2,C=1", 4) + image("a=t,i=3", 5) + image("a=T,i=4,C=1", 6)
+	upload := image("a=f,i=4", 7)
+	split := strings.Index(upload, "\x1b\\") + 2
+	outputs := []string{
+		"some text",
+		// compose a frame from another, and edit one
+		"\x1b_Ga=c,i=1,r=2,c=3,w=5,h=5,C=1,q=2\x1b\\",
+		string(graphics_command_with_data("a=f,i=1,r=3,x=2,y=3,s=1,v=1,f=32,q=2", []byte{1, 2, 3, 4})),
+		// a new frame drawn over an existing one, and deleting a frame
+		string(graphics_command_with_data("a=f,i=1,c=3,s=1,v=1,f=32,q=2", []byte{5, 6, 7, 8})),
+		"\x1b_Ga=d,d=f,i=1,r=2,q=2\x1b\\\x1b_Ga=a,i=1,s=1,c=2,q=2\x1b\\",
+		// replacing and deleting images
+		image("a=t,i=2", 8) + "\x1b_Ga=d,d=I,i=3,q=2\x1b\\",
+		// an upload of the program, with other output between its chunks
+		upload[:split], "\x1b[?1049h", "\x1b[?1049l" + upload[split:],
+	}
+	new_screen := func() *Screen {
+		s, err := NewScreen(20, 6, 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(s.Close)
+		s.CellWidth, s.CellHeight = 10, 20
+		return s
+	}
+	// how much of the data of images is parsed before each output
+	for _, pieces := range []int{0, 1, 3} {
+		a, b := new_screen(), new_screen()
+		program := NewParser(a)
+		program.Parse([]byte(input))
+		state, deferred := a.WriteStateDeferringImages(nil)
+		a.TakeImageAccesses()
+		client := NewParser(b)
+		client.Parse([]byte(state))
+		if deferred.Size() < 6*width*height*4 {
+			t.Fatalf("Not enough data is deferred: %d", deferred.Size())
+		}
+		for _, output := range outputs {
+			for range pieces {
+				client.Parse([]byte(deferred.Next(1)))
+			}
+			program.Parse([]byte(output))
+			client.Parse([]byte(deferred.Use(a.TakeImageAccesses())))
+			client.Parse([]byte(output))
+		}
+		client.Parse([]byte(deferred.All()))
+		if !deferred.IsEmpty() || deferred.Size() != 0 {
+			t.Fatal("Data remains")
+		}
+		if want, got := state_dump(a)+cells_dump(a), state_dump(b)+cells_dump(b); want != got {
+			t.Fatalf("%d pieces: the screens differ\nwant:\n%.3000s\ngot:\n%.3000s", pieces, want, got)
 		}
 	}
 }
@@ -471,12 +565,12 @@ func TestWriteStateUnfinishedFrame(t *testing.T) {
 			transmit("I=7") + "\x1b_Ga=f,I=7,f=24,s=20,v=10,m=1,q=2;" + first + "\x1b\\",
 			"\x1b_Ga=f,m=0,q=2;" + rest + "\x1b\\"},
 		"main screen": {
-			transmit("i=1") + "\x1b[?1049h\x1b_Ga=f,b=1,i=1,f=24,s=20,v=10,m=1,q=2;" + first + "\x1b\\",
-			"\x1b_Ga=f,b=1,m=0,q=2;" + rest + "\x1b\\\x1b[?1049l"},
+			transmit("i=1") + "\x1b_Ga=f,i=1,f=24,s=20,v=10,m=1,q=2;" + first + "\x1b\\\x1b[?1049h",
+			"\x1b[?1049l\x1b_Ga=f,m=0,q=2;" + rest + "\x1b\\"},
 		"alternate screen and the one in use": {
-			transmit("i=1") + "\x1b[?47h" + transmit("i=2") + "\x1b[?47l\x1b_Ga=f,b=2,i=2,f=24,s=20,v=10,m=1,q=2;" + first + "\x1b\\" +
-				"\x1b_Ga=f,i=1,f=24,s=20,v=10,m=1,q=2;" + first + "\x1b\\",
-			"\x1b_Ga=f,b=2,m=0,q=2;" + rest + "\x1b\\\x1b_Gm=0,q=2;" + rest + "\x1b\\"},
+			transmit("i=1") + "\x1b[?47h" + transmit("i=2") + "\x1b_Ga=f,i=2,f=24,s=20,v=10,m=1,q=2;" + first + "\x1b\\" +
+				"\x1b[?47l\x1b_Ga=f,i=1,f=24,s=20,v=10,m=1,q=2;" + first + "\x1b\\",
+			"\x1b_Gm=0,q=2;" + rest + "\x1b\\\x1b[?47h\x1b_Gm=0,q=2;" + rest + "\x1b\\\x1b[?47l"},
 	} {
 		screen := func() *Screen {
 			s, err := NewScreen(20, 6, 10)
@@ -582,7 +676,8 @@ func TestWriteStateFrameChanges(t *testing.T) {
 			}
 			original := screen(c.input)
 			// until the frames are compared they are sent whole
-			if state := original.write_state(0, nil); strings.Contains(state, "a=f,i=1,r=2,") {
+			// each change is followed by an edit of one pixel
+			if state := original.write_state(0, nil); strings.Contains(state, ",s=1,v=1,X=1,m=") {
 				t.Fatalf("%s: changes were sent without being computed", name)
 			}
 			compute_frame_changes(original)
@@ -600,6 +695,35 @@ func TestWriteStateFrameChanges(t *testing.T) {
 				t.Fatalf("%s: frames are not independent\nwant:\n%.3000s\ngot:\n%.3000s", name, want, got)
 			}
 		}
+	}
+}
+
+// A frame drawn over a transient one becomes transient, so changes are not sent
+// relative to it for frames that are not
+func TestWriteStateFrameChangesOfTransientFrames(t *testing.T) {
+	const width, height = 80, 40
+	r := rand.New(rand.NewPCG(1, 2))
+	pixels := make([]byte, width*height*3)
+	for i := range pixels {
+		pixels[i] = byte(r.Uint32())
+	}
+	cmd := func(keys string) string {
+		return string(graphics_command_with_data(fmt.Sprintf("%s,f=24,s=%d,v=%d,q=2", keys, width, height), pixels))
+	}
+	screen := func(input string) *Screen {
+		s, err := NewScreen(20, 6, 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(s.Close)
+		s.CellWidth, s.CellHeight = 10, 20
+		NewParser(s).Parse([]byte(input))
+		return s
+	}
+	original := screen(cmd("a=t,i=1,N=1") + cmd("a=f,i=1"))
+	compute_frame_changes(original)
+	if want, got := state_dump(original), state_dump(screen(original.write_state(0, nil))); want != got {
+		t.Fatalf("the state is not reproduced\nwant:\n%.3000s\ngot:\n%.3000s", want, got)
 	}
 }
 

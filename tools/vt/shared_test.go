@@ -469,7 +469,13 @@ func (r *recorder) HandleMultiCellCommand(cmd *MultiCellCommand, payload []byte)
 }
 
 func (r *recorder) HandleGraphicsCommand(cmd *GraphicsCommand, payload []byte) {
-	r.add_command("graphics_command", cmd, payload)
+	if cmd.Handle_verb != 0 {
+		r.add("image_handle", string(rune(cmd.Handle_verb)), cmd.Image_handle)
+	}
+	// reported above, as C does, and not as fields of the command
+	fields := *cmd
+	fields.Handle_verb, fields.Image_handle = 0, 0
+	r.add_command("graphics_command", &fields, payload)
 }
 
 // The fields of glyph_command_as_dict(), all that were parsed
@@ -525,6 +531,7 @@ var kitty_dcs_events = map[KittyDCSKind]string{
 	KittyDCSAsk: "handle_remote_askpass", KittyDCSClone: "handle_remote_clone", KittyDCSEdit: "handle_remote_edit",
 	KittyDCSEdit2:       "handle_remote_edit2",
 	KittyDCSColorScheme: "handle_remote_color_scheme", KittyDCSRestoreCursorAppearance: "handle_restore_cursor_appearance",
+	KittyDCSDomain: "handle_domain_event",
 }
 
 func (r *recorder) HandleKittyDCS(kind KittyDCSKind, data []byte) {

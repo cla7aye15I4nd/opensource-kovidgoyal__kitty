@@ -125,6 +125,8 @@ type graphics_image struct {
 	// The id with which the scrollback pager refers to an image the client
 	// gave no id, see assign_pager_ids(), zero until it is given one
 	pager_id uint32
+	// With which private commands refer to the image, zero for none
+	handle uint64
 }
 
 // The data being loaded by a command, perhaps in several chunks, matches LoadData in graphics.h
@@ -156,7 +158,11 @@ type graphics_manager struct {
 	// The most data of images to keep, the least recently used images are removed first
 	storage_limit     uint64
 	currently_loading graphics_load_data
-	image_id_counter  uint64
+	// That of private commands, so that they do not disturb the transmissions of programs
+	private_loading graphics_load_data
+	// The images whose data, or animation, commands have used, see TakeImageAccesses()
+	accessed         []uint64
+	image_id_counter uint64
 	// The last id given to an image for the scrollback pager, see assign_pager_ids()
 	pager_id_counter uint64
 	used_storage     uint64
@@ -510,14 +516,11 @@ func (b *query_keys) put(g *GraphicsCommand) {
 // Matches supported_keys_for_query()
 func supported_keys_for_query(g *GraphicsCommand) string {
 	action := g.Report_supported
-	if action == 0 || !strings.ContainsRune("tTqpdfacru", rune(action)) {
+	if action == 0 || !strings.ContainsRune("tTqpdfacr", rune(action)) {
 		return ""
 	}
 	var b query_keys
 	b.printf(",e=%c", action)
-	if (g.Screen_buffer == 1 || g.Screen_buffer == 2) && strings.ContainsRune("fau", rune(action)) {
-		b.uint('b', g.Screen_buffer)
-	}
 	switch action {
 	case 't', 'T', 'q', 'f':
 		b.flag('t', g.Transmission_type)
@@ -537,7 +540,6 @@ func supported_keys_for_query(g *GraphicsCommand) string {
 		if g.Usage_hints != 0 && g.Usage_hints&^graphics_usage_hint_transient == 0 {
 			b.printf(",N=%d", g.Usage_hints)
 		}
-		b.one('F', g.From_file)
 		if action == 'f' {
 			b.uint('x', g.X_offset)
 			b.uint('y', g.Y_offset)

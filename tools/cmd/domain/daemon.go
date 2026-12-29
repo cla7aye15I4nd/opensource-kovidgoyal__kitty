@@ -24,10 +24,11 @@ var _ = fmt.Print
 
 // Variables so that tests can change them
 var (
-	// How long the daemon waits for its first client
+	// How long the daemon waits for its first client. Until it has had a window,
+	// this is also how long it waits after a client disconnects, as that can
+	// be the process that started it, with kitty yet to connect.
 	first_client_timeout = 10 * time.Second
-	// How long the daemon keeps running with no clients and windows, so that
-	// kitty can connect after something else started it
+	// How long the daemon keeps running with no clients and windows, once it has had windows
 	idle_timeout = 5 * time.Second
 	// How long windows whose programs have ended are kept, when there is nothing else
 	keep_ended_windows_for = 7 * 24 * time.Hour
@@ -50,6 +51,8 @@ type daemon struct {
 	clients map[*client]bool
 	groups  map[string]*group
 	is_idle bool
+	// Whether there has ever been a window
+	had_windows bool
 	// Runs when there have been no clients and windows for a while
 	idle_timer *time.Timer
 	// Runs when there have only been windows whose programs have ended for a while
@@ -162,7 +165,11 @@ func (d *daemon) check_idle() {
 		}
 	}
 	if len(d.groups) == 0 {
-		d.idle_timer.Reset(idle_timeout)
+		timeout := first_client_timeout
+		if d.had_windows {
+			timeout = idle_timeout
+		}
+		d.idle_timer.Reset(timeout)
 	} else if d.forget_timer == nil {
 		d.forget_timer = time.AfterFunc(keep_ended_windows_for, d.forget_ended_windows)
 	}
@@ -330,6 +337,7 @@ func (d *daemon) window_ended(w *window) {
 		if !killed {
 			a.client.send_event(event_exited, exited_event{w.uid, w.current_exit_status()})
 		}
+		w.send_all_image_data(a)
 		a.out.finish()
 	}
 	if c := w.tell_when_killed; c != nil {
@@ -342,6 +350,7 @@ func (d *daemon) window_ended(w *window) {
 		if a != nil || killed {
 			v.client.send_event(event_exited, exited_event{w.uid, w.current_exit_status()})
 		}
+		w.send_all_image_data(v)
 		v.out.finish()
 	}
 	w.viewers = nil
@@ -645,6 +654,7 @@ func (c *client) new_window(args *NewWindowArgs) (ans any, err error) {
 	if is_new {
 		s.set_controller(c)
 		d.groups[s.name] = s
+		d.had_windows = true
 	}
 	s.windows = append(s.windows, w)
 	w.start()

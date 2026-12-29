@@ -500,19 +500,6 @@ its image. kitty answers with ``EBADF:Failed to read image file`` for all of
 these and writes the actual reason to its log, which only the local user can
 see.
 
-.. _graphics_data_from_file:
-
-A program that itself reads a file and sends its contents to the terminal, for
-example a multiplexer forwarding the images of programs running in it to a
-terminal on another computer, must prevent the same leak. It does so with the
-``F=1`` key, which tells the terminal that the data was read from a file. The
-terminal then reports all errors that depend on the data as
-``EBADF:Failed to read image file``, including receiving too little or too much
-of it, so that a file which could not be read can be sent as no data at all.
-The key is needed only in the first chunk. To find out whether a terminal
-supports it, send a :ref:`feature query <graphics_query_features>` with
-``e=t,F=1``.
-
 .. _graphics_verified_files:
 
 Verified files
@@ -1116,69 +1103,6 @@ Some examples::
     <ESC>_Ga=d,d=p,x=3,y=4<ESC>\  # delete all placements that intersect the cell at (3, 4), without freeing data
 
 
-.. _graphics_screen_buffer:
-
-Changing the images of the other screen
--------------------------------------------
-
-.. versionadded:: 1.0.0
-   The ``b`` key
-
-The main and alternate screens have separate images, and commands act on those
-of the screen in use. The ``b`` key makes a command act on the images of the
-main screen, with ``b=1``, or of the alternate screen, with ``b=2``, without
-switching screens. ``b=0``, the default, is the screen in use. It can only be
-used to change an existing image, with the actions ``a=f``, to
-:ref:`transfer animation frame data <animation_protocol>`, ``a=a``, to control
-animation, and ``a=u``, to :ref:`remove its id <graphics_remove_id>`. None of
-these use the cursor. For example, to replace the data of the image with id=31
-of the main screen::
-
-    <ESC>_Ga=f,b=1,i=31,r=1,X=1,s=100,v=30,m=1;<encoded data first chunk><ESC>\
-    <ESC>_Ga=f,b=1,m=0;<encoded data last chunk><ESC>\
-
-When the data is sent in chunks, every chunk must have the ``b`` key, as well as
-``a=f``. Using it with any other action, or with a value other than these, is an
-``EINVAL`` error. Before using it, find out whether the terminal supports it,
-with a :ref:`feature query <graphics_query_features>` such as ``e=f,b=1``, as a
-terminal that does not know the key might ignore only the key, and change the
-images of the screen in use.
-
-
-.. _graphics_remove_id:
-
-Removing image ids
--------------------------------------------
-
-.. versionadded:: 1.0.0
-   The ``a=u`` action
-
-The id and number of an image can be removed, with the ``a=u`` action::
-
-    <ESC>_Ga=u,i=31<ESC>\    # the image with id=31
-    <ESC>_Ga=u,I=13<ESC>\    # the newest image with number=13
-
-The image is then the same as one that was transmitted without an id or number.
-Its placements, including those relative to them or that they are relative to,
-and its animation, if any, are not changed, but its placements no longer have
-placement ids. No command can refer to it, and its id can be used for another
-image. Without placements it could never be displayed again, so an image that
-has none is deleted, along with its data. If data for the image is being
-transmitted in chunks, the transmission is aborted, as with the delete commands.
-
-The reply, unless suppressed with the ``q`` key, is ``OK``, with the id the
-image had, and the number if it was specified. If there is no such image, the
-terminal replies with an ``ENOENT`` error. Since :ref:`Unicode placeholders
-<graphics_unicode_placeholders>` refer to images by their ids, the id of an image
-that has a virtual placement cannot be removed, the terminal replies with an
-``EINVAL`` error and nothing is changed.
-
-This is useful for a program that needs an id only while it is setting up an
-image, for example, a multiplexer recreating an image that has no id in another
-terminal. To find out whether a terminal supports it, send a :ref:`feature query
-<graphics_query_features>` with ``e=u``.
-
-
 Suppressing responses from the terminal
 -------------------------------------------
 
@@ -1494,21 +1418,16 @@ Key      Value                 Default    Description
 =======  ====================  =========  =================
 ``a``    Single character.     ``t``      The overall action this graphics command is performing.
          ``(a, c, d, f,                   ``t`` - transmit data, ``T`` - transmit data and display image,
-         p, q, r, t, T, u)``              ``q`` - query terminal, ``p`` - put (display) previous transmitted image,
+         p, q, r, t, T)``                 ``q`` - query terminal, ``p`` - put (display) previous transmitted image,
                                           ``d`` - delete image, ``f`` - transmit data for animation frames,
                                           ``a`` - control animation, ``c`` - compose animation frames,
-                                          ``r`` - read image data,
-                                          ``u`` - :ref:`remove the id of an image <graphics_remove_id>`
+                                          ``r`` - read image data
 
 ``q``    ``0, 1, 2``           ``0``      Suppress responses from the terminal to this graphics command.
 
-``b``    ``0, 1, 2``           ``0``      The screen whose images the command acts on, see
-                                          :ref:`graphics_screen_buffer`. ``0`` is the screen in use,
-                                          ``1`` the main screen and ``2`` the alternate screen.
-
 ``e``    Single character.     ``null``   When set in a query, report the supported keys from the query, interpreted
          ``(a, c, d, f,                   as for the specified action, in the response, see
-         p, q, r, t, T, u)``              :ref:`graphics_query_features`.
+         p, q, r, t, T)``                 :ref:`graphics_query_features`.
 
 **Keys for image transmission**
 -----------------------------------------------------------
@@ -1528,8 +1447,6 @@ Key      Value                 Default    Description
 ``o``    Single character.     ``null``   The type of data compression.
          ``only z, s, p``
 ``m``    zero or one           ``0``      Whether there is more chunked data available.
-``F``    zero or one           ``0``      :ref:`The data was read from a file <graphics_data_from_file>`, so
-                                          do not report why it could not be loaded.
 ``N``    bitmask               ``0``      Usage hints from the client to the terminal about the intended use of
                                           the image.
 **Keys for image display**

@@ -45,9 +45,9 @@ func is_file_transmission(transmission_type byte) bool {
 }
 
 // Whether errors that depend on the data must be reported with the generic image file error: it was read from a file,
-// by the terminal or, with F=1, by the program. Matches hides_data_errors()
+// by the terminal or by the daemon of a domain, which sends it with the f private command. Matches hides_data_errors()
 func hides_data_errors(g *GraphicsCommand) bool {
-	return is_file_transmission(g.Transmission_type) || g.From_file != 0
+	return is_file_transmission(g.Transmission_type) || g.Handle_verb == 'f'
 }
 
 // The name of the error that zlib reports, matches zlib_strerror()
@@ -188,6 +188,15 @@ func (self *graphics_manager) load_image_data(img *graphics_image, g *GraphicsCo
 	ld := &self.currently_loading
 	switch transmission_type {
 	case 'd': // direct
+		if g.Handle_verb == 'b' {
+			// blank, the buffer can have the data of an image that was removed
+			ld.buf = new_image_buffer(int(ld.data_sz))[:ld.data_sz]
+			ld.own_buf = ld.buf[:0]
+			clear(ld.buf)
+			ld.loading_completed_successfully = true
+			ld.loading_for = image_and_frame{}
+			break
+		}
 		if ld.buf_capacity-uint64(len(ld.buf)) < uint64(len(payload)) {
 			// PNG data can be of any size up to the limit, but the other formats have a known size
 			if uint64(len(ld.buf))+uint64(len(payload)) > max_graphics_data_size || data_fmt != graphics_format_png {
@@ -320,7 +329,8 @@ func (self *graphics_manager) handle_add_command(g *GraphicsCommand, payload []b
 	if data_fmt == 0 {
 		data_fmt = graphics_format_rgba
 	}
-	init_img := !(tt == 'd' && ld.loading_for.image_id != 0)
+	// the f private command starts a transmission, as that of a file does
+	init_img := !(tt == 'd' && g.Handle_verb != 'f' && ld.loading_for.image_id != 0)
 	var img *graphics_image
 	if init_img {
 		ld.loading_for = image_and_frame{}
@@ -332,6 +342,8 @@ func (self *graphics_manager) handle_add_command(g *GraphicsCommand, payload []b
 			img = self.img_by_client_id(iid)
 		}
 		if img != nil {
+			// data sent for the handle is for what is being replaced
+			img.handle = 0
 			self.free_image_resources(img)
 			img.root_frame_data_loaded = false
 			img.indexed_px_sz = 0

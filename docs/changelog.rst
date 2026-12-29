@@ -132,10 +132,6 @@ Detailed list of changes
   and :code:`icat` has a new ``--transfer-mode=verified-file`` to use it without
   detecting support
 
-- Graphics protocol: Add the ``a=u`` action to :ref:`remove the id of an image
-  <graphics_remove_id>` and the ``b`` key to :ref:`change the images of the
-  screen that is not in use <graphics_screen_buffer>`
-
 - Graphics protocol: **Behavior change:** Temporary files (``t=t``) are now only
   read if they are in a temporary directory and have
   :code:`tty-graphics-protocol` in their path, so that programs cannot use them
@@ -150,9 +146,6 @@ Detailed list of changes
 
 - Graphics protocol: Do not report the size of a PNG file when it is too large to
   be used as an animation frame
-
-- Graphics protocol: Add the ``F=1`` key, for programs that send the contents of
-  files, to not report why they could not be loaded
 
 - Graphics protocol: Fix queries sent in chunks not being replied to
 
@@ -264,6 +257,21 @@ Detailed list of changes
 - Faster and more accurate syntax highlighting using tree-sitter in the diff,
   pager and choose-files kittens, which now also highlight kitty config and
   session files
+
+- macOS: Show typing and scrolling sooner during continuous output or scrolling
+
+- Send key presses and responses to queries to programs without waiting for
+  another thread to wake up
+
+- Show the resized contents of an OS window at once, instead of after
+  :opt:`resize_debounce_time`, when it is resized in a single step, for example,
+  by a window manager. On Linux programs are now also resized once at the start of
+  resizing an OS window with the mouse.
+
+- macOS: Use less CPU for blinking cursors and slow output
+
+- macOS: Fix all kitty windows freezing for up to a second when another
+  application's window covers one with rapidly changing content
 
 - Smaller xz compressed standalone kitten binaries, used automatically by the
   :doc:`ssh kitten </kittens/ssh>` and :code:`kitten update-self`
