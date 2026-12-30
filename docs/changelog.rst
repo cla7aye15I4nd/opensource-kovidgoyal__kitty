@@ -154,8 +154,7 @@ Detailed list of changes
 .. rubric:: More new features
 
 - Set :opt:`multi_key_hint_delay` to see the possible next keys when pausing
-  in a multi-key shortcut. With hints enabled, an unbound :kbd:`Esc` cancels
-  the shortcut even before the hints appear (:iss:`4432`, inspired by :pull:`9331`)
+  in a multi-key shortcut (:iss:`4432`)
 
 - Confirmations and questions are now translucent popups over the window
 
@@ -180,6 +179,17 @@ Detailed list of changes
 
 - :ac:`select_tab` and the other actions that show a list to choose from: Show
   the list 100 ms sooner, by not starting Python for it
+
+- Start kittens and ``kitten @`` commands faster
+
+- unicode-input kitten: Open and search for characters by name faster
+
+- pager kitten: Search text that has formatting, hyperlinks, tabs or characters
+  that are not ASCII faster
+
+- hints kitten: Find and draw matches in large amounts of text faster
+
+- Kittens: Draw the screen with fewer, larger writes to the terminal
 
 - Remote control: :option:`kitten @ launch --capture-output` to get the output
   and exit code of a program
@@ -227,6 +237,9 @@ Detailed list of changes
   macOS), shader-slang, a C++ compiler and Vulkan headers
 
 .. rubric:: Security fixes
+
+- Add :opt:`harden_graphics_protocol` to block, or warn about, programs sending
+  images using files and shared memory without proving they can access them
 
 - Fix command execution via malicious directory names in the ssh kitten and
   malicious file names in zsh completion (:pull:`11215`)
@@ -286,7 +299,11 @@ Detailed list of changes
   spec exactly, as documented
 
 - transfer kitten: Fix receiving hanging when a file is removed or cannot be
-  read after the transfer starts (:pull:`11279`)
+  read after the transfer starts and silently skipping sub-directories that
+  cannot be read (:pull:`11279`, :pull:`11285`)
+
+- Graphics protocol: Fix a memory leak when a window is closed before an image
+  sent to it in chunks is complete (:pull:`11284`)
 
 
 0.51.1 [2026-11-23]
