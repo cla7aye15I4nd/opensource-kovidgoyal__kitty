@@ -248,6 +248,13 @@ Detailed list of changes
   submit what is typed at a shell prompt, open an editor, send escape codes via
   directory names or write to programs via the ssh kitten
 
+- remote_file kitten: Fix a crafted hyperlink being able to run commands on the
+  remote computer, when the login shell there is fish, csh or tcsh and the file
+  is edited, opened or saved
+
+- remote_file kitten: Fix a hyperlink to a file whose name is not valid UTF-8
+  reading or overwriting a different file
+
 - Fix clicking a ``file://`` URL pointing to another computer opening the local
   file
 
@@ -304,6 +311,15 @@ Detailed list of changes
 
 - Graphics protocol: Fix a memory leak when a window is closed before an image
   sent to it in chunks is complete (:pull:`11284`)
+
+- choose-files kitten: Fix ignore patterns with a literal ``-`` in a character
+  class, such as ``[._-]``, or with a POSIX class, such as ``[[:digit:]]``, not
+  matching the same files as git, and character classes in patterns such as
+  ``/a[!x]b`` matching ``/`` (:pull:`11286`)
+
+- themes and choose-fonts kittens: Fix blank lines in :file:`kitty.conf` being
+  removed and the file being left without a newline at the end, which broke the
+  next setting appended to it (:pull:`11288`)
 
 
 0.51.1 [2026-11-23]
