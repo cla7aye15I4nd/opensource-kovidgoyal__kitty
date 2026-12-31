@@ -14,6 +14,7 @@ import (
 	"sync"
 
 	parallel "github.com/kovidgoyal/go-parallel"
+	"github.com/kovidgoyal/kitty/kittens/diff/xdiff"
 	"github.com/kovidgoyal/kitty/tools/simdstring"
 	"github.com/kovidgoyal/kitty/tools/utils"
 	"github.com/kovidgoyal/kitty/tools/utils/images"
@@ -23,39 +24,25 @@ import (
 
 var _ = fmt.Print
 
-const GIT_DIFF = `git diff --no-color --no-ext-diff --exit-code -U_CONTEXT_ --no-index --`
+// The hunks must be of the files as they are drawn, so ignore the git settings
+// that hide or convert text, or leave out the space at the start of empty
+// context lines. See also isolated_git_dir.
+const GIT_DIFF = `git -c diff.suppressBlankEmpty=false diff --no-color --no-ext-diff --no-textconv --text --exit-code -U_CONTEXT_ --no-index --`
 const DIFF_DIFF = `diff -p -U _CONTEXT_ --`
 
 var diff_cmd []string
 
-var GitExe = sync.OnceValue(func() string {
-	return utils.FindExe("git")
-})
-
-var DiffExe = sync.OnceValue(func() string {
-	return utils.FindExe("diff")
-})
-
-func find_differ() {
-	if GitExe() != "git" && exec.Command(GitExe(), "--help").Run() == nil {
-		diff_cmd, _ = shlex.Split(GIT_DIFF)
-	} else if DiffExe() != "diff" && exec.Command(DiffExe(), "--help").Run() == nil {
-		diff_cmd, _ = shlex.Split(DIFF_DIFF)
-	} else {
-		diff_cmd = []string{}
-	}
-}
-
-func set_diff_command(q string) error {
+func set_diff_command(q string) (err error) {
+	is_git := false
+	isolated_git = nil
 	switch q {
-	case "auto":
-		find_differ()
-	case "builtin", "":
+	case "auto", "builtin", "":
 		diff_cmd = []string{}
 	case "diff":
 		diff_cmd, _ = shlex.Split(DIFF_DIFF)
 	case "git":
 		diff_cmd, _ = shlex.Split(GIT_DIFF)
+		is_git = true
 	default:
 		c, err := shlex.Split(q)
 		if err != nil {
@@ -63,7 +50,10 @@ func set_diff_command(q string) error {
 		}
 		diff_cmd = c
 	}
-	return nil
+	if is_git {
+		isolated_git, err = new_isolated_git_dir(diff_cmd[0])
+	}
+	return
 }
 
 // Region represents a highlighted byte range within a line.
@@ -425,9 +415,14 @@ func parse_hunk_header(line string) *Hunk {
 	left, right, _ := strings.Cut(linespec, " ")
 	ls, lc := parse_range(left)
 	rs, rc := parse_range(right)
+	return new_hunk(ls, lc, rs, rc, title)
+}
+
+// new_hunk takes the line numbers as they are in a unified diff hunk header
+func new_hunk(left_start, left_count, right_start, right_count int, title string) *Hunk {
 	return &Hunk{
-		title: title, left_start: ls - 1, left_count: lc, right_start: rs - 1, right_count: rc,
-		largest_line_number: utils.Max(ls-1+lc, rs-1+rc),
+		title: title, left_start: left_start - 1, left_count: left_count, right_start: right_start - 1, right_count: right_count,
+		largest_line_number: utils.Max(left_start-1+left_count, right_start-1+right_count),
 	}
 }
 
@@ -557,6 +552,12 @@ func parse_patch(raw string, left_lines, right_lines []string) (ans *Patch, err 
 			}
 		}
 	})
+	err = ans.finalize(left_lines, right_lines)
+	return
+}
+
+// finalize computes everything that depends on all the hunks being present
+func (ans *Patch) finalize(left_lines, right_lines []string) (err error) {
 	for _, h := range ans.all_hunks {
 		err = h.finalize(left_lines, right_lines)
 		if err != nil {
@@ -575,12 +576,34 @@ func parse_patch(raw string, left_lines, right_lines []string) (ans *Patch, err 
 	return
 }
 
-func run_diff(file1, file2 string, num_of_context_lines int) (ok, is_different bool, patch string, err error) {
+// run_diff_command returns the output of the external diff command
+func run_diff_command(path1, path2 string, num_of_context_lines int) (patch string, err error) {
+	context := strconv.Itoa(num_of_context_lines)
+	cmd := utils.Map(func(x string) string {
+		return strings.ReplaceAll(x, "_CONTEXT_", context)
+	}, diff_cmd)
+
+	cmd = append(cmd, path1, path2)
+	c := exec.Command(cmd[0], cmd[1:]...)
+	if isolated_git != nil {
+		isolated_git.apply(c)
+	}
+	stdout, stderr := bytes.Buffer{}, bytes.Buffer{}
+	c.Stdout, c.Stderr = &stdout, &stderr
+	if err = c.Run(); err != nil {
+		var e *exec.ExitError
+		if !errors.As(err, &e) || e.ExitCode() != 1 {
+			return "", fmt.Errorf("Failed to diff %s vs. %s with error: %w and output:\n%s", path1, path2, err, stderr.String())
+		}
+	}
+	return stdout.String(), nil
+}
+
+func do_diff(file1, file2 string, context_count int) (ans *Patch, err error) {
 	// Symlinks that are compared by their targets have no file that can be
 	// given to an external command, so use the builtin differ for them.
 	_, is_link1 := link_target(file1)
 	_, is_link2 := link_target(file2)
-	use_builtin := len(diff_cmd) == 0 || is_link1 || is_link2
 	// we resolve symlinks because git diff does not follow symlinks, while diff
 	// does. We want consistent behavior, also for integration with git difftool
 	// we always want symlinks to be followed.
@@ -595,50 +618,6 @@ func run_diff(file1, file2 string, num_of_context_lines int) (ok, is_different b
 			return
 		}
 	}
-	if use_builtin {
-		data1, err := data_for_path(path1)
-		if err != nil {
-			return false, false, "", err
-		}
-		data2, err := data_for_path(path2)
-		if err != nil {
-			return false, false, "", err
-		}
-		patchb := Diff(path1, data1, path2, data2, num_of_context_lines)
-		if patchb == nil {
-			return true, false, "", nil
-		}
-		return true, len(patchb) > 0, utils.UnsafeBytesToString(patchb), nil
-	} else {
-		context := strconv.Itoa(num_of_context_lines)
-		cmd := utils.Map(func(x string) string {
-			return strings.ReplaceAll(x, "_CONTEXT_", context)
-		}, diff_cmd)
-
-		cmd = append(cmd, path1, path2)
-		c := exec.Command(cmd[0], cmd[1:]...)
-		stdout, stderr := bytes.Buffer{}, bytes.Buffer{}
-		c.Stdout, c.Stderr = &stdout, &stderr
-		err = c.Run()
-		if err != nil {
-			var e *exec.ExitError
-			if errors.As(err, &e) && e.ExitCode() == 1 {
-				return true, true, stdout.String(), nil
-			}
-			return false, false, stderr.String(), err
-		}
-		return true, false, stdout.String(), nil
-	}
-}
-
-func do_diff(file1, file2 string, context_count int) (ans *Patch, err error) {
-	ok, _, raw, err := run_diff(file1, file2, context_count)
-	if !ok {
-		return nil, fmt.Errorf("Failed to diff %s vs. %s with errors:\n%s", file1, file2, raw)
-	}
-	if err != nil {
-		return
-	}
 	left_lines, err := lines_for_path(file1)
 	if err != nil {
 		return
@@ -647,7 +626,28 @@ func do_diff(file1, file2 string, context_count int) (ans *Patch, err error) {
 	if err != nil {
 		return
 	}
-	ans, err = parse_patch(raw, left_lines, right_lines)
+	if len(diff_cmd) > 0 && !is_link1 && !is_link2 {
+		raw, err := run_diff_command(path1, path2, context_count)
+		if err != nil {
+			return nil, err
+		}
+		return parse_patch(raw, left_lines, right_lines)
+	}
+	data1, err := data_for_path(path1)
+	if err != nil {
+		return
+	}
+	data2, err := data_for_path(path2)
+	if err != nil {
+		return
+	}
+	// a symlink target is not text in any language
+	var find_title xdiff.TitleFinder
+	if !is_link1 && !is_link2 {
+		find_title = title_finder_for(file1, file2)
+	}
+	ans = &Patch{all_hunks: builtin_hunks(data1, data2, context_count, find_title)}
+	err = ans.finalize(left_lines, right_lines)
 	return
 }
 

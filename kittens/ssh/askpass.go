@@ -10,12 +10,17 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
+	"regexp"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	shm "github.com/kovidgoyal/go-shm/v3"
 	"github.com/kovidgoyal/kitty/tools/cli"
 	"github.com/kovidgoyal/kitty/tools/tty"
+	"github.com/shirou/gopsutil/v4/process"
 )
 
 var _ = fmt.Print
@@ -38,23 +43,89 @@ func trigger_ask(name string) int {
 	return 0
 }
 
+var destination_pat = sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(`\S*@\S*`) })
+var otp_word_pat = sync.OnceValue(func() *regexp.Regexp {
+	return regexp.MustCompile(`(?:^|[^a-z0-9])(?:[th]?otp|2fa)(?:$|[^a-z0-9])`)
+})
+
+// The prompt in lowercase, without any user@host, which are added by ssh itself
+// and some servers, so that they are not mistaken for a part of the question,
+// for example, the otp in hotpot.
+func normalized_prompt(msg string) string {
+	return destination_pat().ReplaceAllLiteralString(strings.ToLower(msg), " ")
+}
+
 func isPasswordPrompt(msg string) bool {
-	q := strings.ToLower(msg)
-	if strings.Contains(q, "passphrase") {
-		return false
-	}
-	return strings.Contains(q, "password")
+	q := normalized_prompt(msg)
+	return strings.Contains(q, "password") && !strings.Contains(q, "passphrase")
 }
 
 func isOTPPrompt(msg string) bool {
-	q := strings.ToLower(msg)
+	q := normalized_prompt(msg)
 	if strings.Contains(q, "passphrase") {
 		return false
 	}
-	if strings.Contains(q, "verification code") || strings.Contains(q, "one-time password") || strings.Contains(q, "one time password") || strings.Contains(q, "authenticator code") || strings.Contains(q, "authentication code") || strings.Contains(q, "two-factor") || strings.Contains(q, "2fa") || strings.Contains(q, "otp") || strings.Contains(q, "passcode") {
-		return true
+	for _, x := range []string{
+		"verification code", "one-time password", "one time password", "authenticator code", "authentication code",
+		"two-factor", "passcode",
+	} {
+		if strings.Contains(q, x) {
+			return true
+		}
 	}
-	return false
+	// These are short enough to be found in other words, such as host names, so
+	// be strict when the question could be for the password instead
+	if strings.Contains(q, "password") {
+		return otp_word_pat().MatchString(q)
+	}
+	return strings.Contains(q, "otp") || strings.Contains(q, "2fa")
+}
+
+func parent_pid(pid int) (int, error) {
+	if p, err := process.NewProcess(int32(pid)); err == nil {
+		if ans, err := p.Ppid(); err == nil {
+			return int(ans), nil
+		}
+	}
+	// gopsutil does not support NetBSD and DragonFly BSD
+	return parent_pid_from_ps(pid)
+}
+
+func parent_pid_from_ps(pid int) (int, error) {
+	output, err := exec.Command("ps", "-o", "ppid=", "-p", strconv.Itoa(pid)).Output()
+	if err != nil {
+		return 0, fmt.Errorf("Failed to get the parent of process %d using ps with error: %w", pid, err)
+	}
+	return strconv.Atoi(strings.TrimSpace(string(output)))
+}
+
+// Whether the ssh process with the specified pid is the one that connects to
+// the host the secrets are for. That one is a child of the kitten, while the ssh
+// processes that connect to jump hosts, because of ProxyJump or ProxyCommand,
+// inherit the same environment, but are descendants of another ssh. The text of
+// the prompt cannot be used for this as it has the host name after aliases are
+// resolved and is partly controlled by the server. When in doubt the answer is
+// no, so that the user is asked instead.
+func is_ssh_for_destination(ssh_pid int, parent_pid func(int) (int, error)) bool {
+	expected, err := strconv.Atoi(os.Getenv("KITTY_SSH_ASKPASS_PID"))
+	if err != nil || expected < 1 {
+		return false
+	}
+	actual, err := parent_pid(ssh_pid)
+	return err == nil && actual == expected
+}
+
+// The answer to the prompt from the secrets in cfg, if there is one
+func autofill_response(msg string, cfg *Config, now time.Time) (string, bool) {
+	// OTP must be checked first as "One-time password" is also a password prompt
+	if cfg.Totp_secret != "" && isOTPPrompt(msg) {
+		code, err := generateTOTP(cfg.Totp_secret, int64(cfg.Totp_digits), int64(cfg.Totp_period), now)
+		return code, err == nil
+	}
+	if cfg.Password != "" && isPasswordPrompt(msg) {
+		return cfg.Password, true
+	}
+	return "", false
 }
 
 func generateTOTP(secret string, digits, period int64, t time.Time) (string, error) {
@@ -115,25 +186,16 @@ func RunSSHAskpass() int {
 	if !is_confirm && !is_fingerprint_check {
 		host := os.Getenv("KITTY_SSH_ASKPASS_HOST")
 		user := os.Getenv("KITTY_SSH_ASKPASS_USER")
-		if host != "" {
+		if host != "" && is_ssh_for_destination(os.Getppid(), parent_pid) {
 			var overrides []string
 			_ = json.Unmarshal([]byte(os.Getenv("KITTY_SSH_ASKPASS_OVERRIDES")), &overrides)
 			if cfg, _, err := load_config(host, user, overrides); err == nil && cfg != nil {
 				if err = resolve_secrets(cfg, false); err != nil {
 					return fatal(err)
 				}
-				// Password autofill
-				if isPasswordPrompt(msg) && cfg.Password != "" {
-					fmt.Println(cfg.Password)
+				if response, ok := autofill_response(msg, cfg, time.Now()); ok {
+					fmt.Println(response)
 					return 0
-				}
-				// OTP autofill
-				if isOTPPrompt(msg) && cfg.Totp_secret != "" {
-					code, err := generateTOTP(cfg.Totp_secret, int64(cfg.Totp_digits), int64(cfg.Totp_period), time.Now())
-					if err == nil {
-						fmt.Println(code)
-						return 0
-					}
 				}
 			}
 		}

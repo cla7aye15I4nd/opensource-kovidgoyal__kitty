@@ -191,6 +191,10 @@ Detailed list of changes
 
 - Kittens: Draw the screen with fewer, larger writes to the terminal
 
+- :doc:`Remote file kitten </kittens/remote_file>`: Open the file in an editor on
+  the remote computer, without downloading it. The command to run can be set per
+  host with :opt:`kitten-ssh.remote_file_command`
+
 - Remote control: :option:`kitten @ launch --capture-output` to get the output
   and exit code of a program
 
@@ -247,6 +251,9 @@ Detailed list of changes
 - Fix program output or hyperlinks being able to launch applications (macOS),
   submit what is typed at a shell prompt, open an editor, send escape codes via
   directory names or write to programs via the ssh kitten
+
+- hints kitten: Fix text on the screen being able to run commands in the editor
+  when opened as a file name and line number with :sc:`goto_file_line`
 
 - remote_file kitten: Fix a crafted hyperlink being able to run commands on the
   remote computer, when the login shell there is fish, csh or tcsh and the file
@@ -320,6 +327,34 @@ Detailed list of changes
 - themes and choose-fonts kittens: Fix blank lines in :file:`kitty.conf` being
   removed and the file being left without a newline at the end, which broke the
   next setting appended to it (:pull:`11288`)
+
+- ssh kitten: Fix the :opt:`kitten-ssh.password` and
+  :opt:`kitten-ssh.totp_secret` saved for a host also being sent to the jump
+  hosts used to connect to it, when they ask for a password or code. You are now
+  asked for those instead
+
+- ssh kitten: Fix :opt:`kitten-ssh.password` being sent instead of a code from
+  :opt:`kitten-ssh.totp_secret` when asked for a one-time password
+
+- fish shell integration: Fix :envvar:`XDG_DATA_DIRS` no longer being a path
+  variable in fish >= 4.10 (:iss:`11291`)
+
+- diff kitten: The builtin differ is now a port of the one in git, with a new
+  :opt:`kitten-diff.diff_algorithm` option to choose the algorithm and function
+  names in hunk headers for many languages. It is used by default, instead of
+  running git, see :opt:`kitten-diff.diff_cmd`
+
+- diff kitten: Fix crashes, errors and changed files being shown as identical
+  because of git settings and attributes that hide or convert the text of
+  files, such as ``textconv`` and ``clean`` filters, ``-diff``,
+  ``core.autocrlf`` and ``diff.suppressBlankEmpty`` (:pull:`11289`)
+
+- :ac:`save_as_session`: Fix environment variables removed with
+  :option:`launch --env` being set to an internal value when the session is
+  loaded (:pull:`11290`)
+
+- Fix kitty quitting at startup when a Python script run by :code:`geninclude`
+  in :file:`kitty.conf` calls :code:`sys.exit()`
 
 
 0.51.1 [2026-11-23]

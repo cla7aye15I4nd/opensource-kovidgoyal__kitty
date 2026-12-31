@@ -342,6 +342,12 @@ the secret in plain text in the config file. For example:
 
 The backend prefix is required. Beware that storing passwords in plain text is
 insecure.
+
+The password is only used for the host you are connecting to, never for jump
+hosts used to reach it, via :code:`ProxyJump` or :code:`ProxyCommand`. You will
+be asked for the passwords of jump hosts. If the :program:`ssh` in your
+:envvar:`PATH` is a wrapper script, it must run the real ssh using :code:`exec`,
+otherwise the password is not used.
 """,
 )
 
@@ -355,7 +361,8 @@ supported. For example:
 
     totp_secret text:JBSWY3DPEHPK3PXP
 
-The backend prefix is required.
+The backend prefix is required. As with :opt:`kitten-ssh.password`, codes are
+never sent to jump hosts.
 """,
 )
 
@@ -374,6 +381,27 @@ opt(
     option_type='int',
     long_text="""
 Time period in seconds for the TOTP code validity. Default is 30.
+""",
+)
+
+opt(
+    'remote_file_command',
+    'exec ${VISUAL:-${EDITOR:-vi}}',
+    long_text="""
+The command used to open files on the remote host, when choosing to run on the
+remote machine in the :doc:`remote file kitten </kittens/remote_file>`. It is run
+by :program:`sh` on the remote host, with the path to the file added as the last
+argument, so it must not end with an operator such as ``;`` or contain
+comments. The default is to use the editor from the :envvar:`VISUAL` or
+:envvar:`EDITOR` environment variables on the remote host. Shells often do not
+read all their startup files when running a single command, so if your editor is
+not found, specify it here, for example::
+
+    remote_file_command nvim
+
+Or, to use the value of :envvar:`EDITOR` set in :file:`.zshrc`::
+
+    remote_file_command zsh -ic 'exec ${=EDITOR} "$1"' zsh
 """,
 )
 

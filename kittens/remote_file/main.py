@@ -23,7 +23,7 @@ def option_text() -> str:
     # kitty) uses the long --hostname form.
     return """\
 --mode -m
-choices=ask,edit
+choices=ask,edit,run
 default=ask
 Which mode to operate in.
 
@@ -38,6 +38,11 @@ Hostname of the remote host.
 
 --ssh-connection-data
 The data used to connect over ssh.
+
+
+--kitten
+type=list
+An override for ssh.conf, from the command line of the ssh kitten.
 """
 
 
@@ -45,16 +50,30 @@ def main(args: list[str]) -> None:
     raise SystemExit('This should be run as kitten remote_file')
 
 
+def ssh_kitten_overrides(ssh_kitten_cmdline: list[str]) -> list[str]:
+    "The arguments for this kitten for the settings in an ssh kitten command line that it uses"
+    from kittens.ssh.utils import get_connection_data
+
+    conn_data = get_connection_data(ssh_kitten_cmdline, extra_args=('--kitten',))
+    if conn_data is None:
+        return []
+    return [f'--kitten={val}' for _, val in conn_data.extra_args if val.startswith('remote_file_command=')]
+
+
 @result_handler()
 def handle_result(args: list[str], data: str | None, target_window_id: int, boss: BossType) -> None:
-    if data:
+    # programs on the remote machine can send results of any type
+    if isinstance(data, str) and data:
         from kitty.fast_data_types import get_options
 
         # The file is in a temporary directory created by the open action in
-        # main.go, which must outlive the program opening the file.
+        # main.go, which must outlive the program opening the file. Anything
+        # else is from a program on the remote machine started by the run
+        # action, which can write to the terminal, and must not be opened.
         tdir = os.path.dirname(data)
-        if os.path.basename(tdir).startswith('kitty-remote-file-open-'):
-            boss.atexit.rmtree(tdir)
+        if not os.path.basename(tdir).startswith('kitty-remote-file-open-') or not os.path.isfile(data):
+            return
+        boss.atexit.rmtree(tdir)
         cmd = command_for_open(get_options().open_url_with)
         open_cmd(cmd, data)
 

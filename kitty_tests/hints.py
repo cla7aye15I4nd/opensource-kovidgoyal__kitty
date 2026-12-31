@@ -46,6 +46,33 @@ class TestHints(BaseTest):
             handle_result([], data, 1, boss)
         custom_handler.assert_called_once_with([], data, 1, boss, ['extra'])
 
+    def test_linenum_path_is_not_interpreted_by_editor(self):
+        self.set_options({'editor': 'vim'})
+        for path, expected in {
+            '+!cmd/a': './+!cmd/a',
+            '-c!cmd/a': './-c!cmd/a',
+            'term://cmd': './term://cmd',
+            'src/a.c': './src/a.c',
+            '/src/a.c': '/src/a.c',
+        }.items():
+            for extra_cli_args, cmd in (
+                ([], ('vim', '+12', expected)),
+                (['nvim', '+{line}', '{path}'], ('nvim', '+12', expected)),
+            ):
+                with self.subTest(path=path, extra_cli_args=extra_cli_args):
+                    boss: Any = Mock()
+                    boss.window_id_map = {}
+                    data = {
+                        'customize_processing': '',
+                        'type': 'linenum',
+                        'linenum_action': 'tab',
+                        'match': [f'{path}:12'],
+                        'groupdicts': [{'path': path, 'line': '12'}],
+                        'extra_cli_args': extra_cli_args,
+                    }
+                    handle_result([], data, 1, boss)
+                    boss.new_tab_with_cwd.assert_called_once_with(*cmd)
+
     def test_remote_files_are_not_opened_locally(self):
         boss: Any = Mock()
         window = Mock()
@@ -62,6 +89,47 @@ class TestHints(BaseTest):
         boss.open_url.reset_mock()
         handle_result([], data, 1, boss)
         self.ae([c.args[0] for c in boss.open_url.call_args_list], ['https://b'])
+
+    def test_match_is_not_parsed_as_option_by_launched_program(self):
+        for text, expected in {
+            '+!cmd': './+!cmd',
+            '-c!cmd': './-c!cmd',
+            'a/b': 'a/b',
+            '/a/b': '/a/b',
+            'https://a.com/+b': 'https://a.com/+b',
+        }.items():
+            for text_type in ('hyperlink', 'path'):
+                with self.subTest(text=text, text_type=text_type):
+                    boss: Any = Mock()
+                    boss.window_id_map = {}
+                    data = {
+                        'customize_processing': '',
+                        'type': text_type,
+                        'programs': ['launch --type=tab vim'],
+                        'match': [text],
+                        'groupdicts': [{}],
+                        'multiple_joiner': '',
+                        'cwd': '/tmp',
+                    }
+                    handle_result([], data, 1, boss)
+                    boss.call_remote_control.assert_called_once_with(self_window=None, args=('launch', '--cwd=/tmp', '--type=tab', 'vim', expected))
+
+    def test_unsafe_urls_are_not_launched(self):
+        boss: Any = Mock()
+        boss.window_id_map = {}
+        data = {
+            'customize_processing': '',
+            'type': 'hyperlink',
+            'programs': ['launch --type=tab nvim'],
+            'match': ['term://cmd', 'https://a.com'],
+            'groupdicts': [{}, {}],
+            'multiple_joiner': '',
+            'cwd': '/tmp',
+        }
+        handle_result([], data, 1, boss)
+        boss.show_error.assert_called_once()
+        # the other matches are still opened
+        boss.call_remote_control.assert_called_once_with(self_window=None, args=('launch', '--cwd=/tmp', '--type=tab', 'nvim', 'https://a.com'))
 
     def test_named_groups_are_passed_to_program(self):
         boss: Any = Mock()

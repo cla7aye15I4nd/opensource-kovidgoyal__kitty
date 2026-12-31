@@ -405,19 +405,29 @@ class PatchFile:
             self._dest_file = tempfile.NamedTemporaryFile(mode='wb', dir=os.path.dirname(os.path.abspath(self.path)), delete=False)
         return self._dest_file
 
-    def close(self) -> None:
+    def close(self, commit: bool = False) -> None:
+        # When commit is False any data written is discarded, leaving the
+        # destination untouched. Never raises an error in that case.
         if self.closed:
             return
         self.closed = True
-        p = self.patcher
+        p, df = self.patcher, self._dest_file
         del self.block_buffer, self.patcher
-        if self._dest_file is not None and not self._dest_file.closed:
-            self._dest_file.close()
-            p.finish_delta_data()
+        try:
+            if commit and df is not None:
+                df.close()
+                p.finish_delta_data()
+                if self.src_file is not None:
+                    os.replace(df.name, self.path)
+                    df = None
+        finally:
+            if df is not None:
+                with suppress(OSError):
+                    df.close()
+                with suppress(OSError):
+                    os.unlink(df.name)
             if self.src_file is not None:
-                os.replace(self.dest_file.name, self.path)
-        if self.src_file is not None and not self.src_file.closed:
-            self.src_file.close()
+                self.src_file.close()
 
     def tell(self) -> int:
         df = self.dest_file
@@ -500,12 +510,16 @@ class DestFile:
     def __repr__(self) -> str:
         return f'DestFile(name={self.name}, file_id={self.file_id}, actual_file={self.actual_file})'
 
-    def close(self) -> None:
+    def close(self, commit: bool = False) -> None:
+        # commit only matters for differential transfers. Other files are
+        # written to directly, so whatever was received remains in them.
         if not self.closed:
             self.closed = True
-            if self.actual_file is not None:
-                self.actual_file.close()
-                self.actual_file = None
+            af, self.actual_file = self.actual_file, None
+            if isinstance(af, PatchFile):
+                af.close(commit)
+            elif af is not None:
+                af.close()
 
     def check_parents(self) -> None:
         # O_NOFOLLOW and friends only protect the final path component. Refuse
@@ -609,6 +623,9 @@ class DestFile:
                 self.close()
                 self.apply_metadata(is_symlink=True)
         elif self.ftype is FileType.regular:
+            if isinstance(self.actual_file, PatchFile) and not self.actual_file.signature_done:
+                # there is nothing to apply a delta to as yet
+                raise TransmissionError(file_id=self.file_id, msg='Data received before the signature was sent')
             decompressed = self.decompressor(data, is_last=is_last)
             if self.actual_file is None:
                 self.make_parent_dirs()
@@ -620,7 +637,7 @@ class DestFile:
                 af.write(decompressed)
                 self.bytes_written = af.tell()
             if is_last:
-                self.close()
+                self.close(commit=True)
                 self.apply_metadata()
 
 
@@ -691,7 +708,11 @@ class ActiveReceive:
 
     def close(self) -> None:
         for x in self.files.values():
-            x.close()
+            try:
+                x.close()
+            except OSError as err:
+                # the remaining files must still be closed
+                log_error(f'Failed to close {x.name} with error: {err}')
         self.files = {}
 
     def cancel(self) -> None:
@@ -724,11 +745,15 @@ class ActiveReceive:
         try:
             df.write_data(self.files, ftc.data, ftc.action is Action.end_data)
         except Exception:
-            df.failed = True
-            with suppress(Exception):
-                df.close()
+            self.fail_file(ftc.file_id)
             raise
         return df
+
+    def fail_file(self, file_id: str) -> None:
+        df = self.files[file_id]
+        df.failed = True  # any further data for it is discarded
+        with suppress(Exception):
+            df.close()
 
     def commit(self, send_os_error: Callable[[OSError, str, 'ActiveReceive', str], None]) -> None:
         directories = sorted((df for df in self.files.values() if df.ftype is FileType.directory), key=lambda x: len(x.name), reverse=True)
@@ -1190,9 +1215,12 @@ class FileTransmission:
                 if self.window_id in get_boss().window_id_map:
                     self.callback_after(partial(self.transmit_rsync_signature, receive_id), timeout=0.1)
                 return
-        if not ar.pending_files_to_transmit_signature_of:
+        pending = ar.pending_files_to_transmit_signature_of
+        while pending and pending[0][0].closed:  # the file failed while waiting
+            pending.popleft()
+        if not pending:
             return
-        fs, file_id = ar.pending_files_to_transmit_signature_of[0]
+        fs, file_id = pending[0]
         pos = 0
         buf = memoryview(bytearray(4096))
         is_finished = False
@@ -1200,12 +1228,14 @@ class FileTransmission:
             try:
                 n = fs.next_signature_block(buf[pos:])
             except OSError as err:
-                if ar.send_errors:
-                    self.send_fail_on_os_error(err, 'Failed to read signature', ar, file_id)
+                ar.fail_file(file_id)
+                self.send_fail_on_os_error(err, 'Failed to read signature', ar, file_id)
+                # carry on with the signatures of the remaining files
+                self.callback_after(partial(self.transmit_rsync_signature, receive_id))
                 return
             if not n:
                 is_finished = True
-                ar.pending_files_to_transmit_signature_of.popleft()
+                pending.popleft()
                 break
             pos += n
 

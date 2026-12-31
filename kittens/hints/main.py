@@ -1,6 +1,7 @@
 #!/usr/bin/env python
 # License: GPL v3 Copyright: 2018, Kovid Goyal <kovid at kovidgoyal.net>
 
+import os
 import sys
 from collections.abc import Sequence
 from functools import lru_cache
@@ -11,7 +12,7 @@ from kitty.clipboard import set_clipboard_string, set_primary_selection
 from kitty.constants import website_url
 from kitty.fast_data_types import get_options
 from kitty.typing_compat import BossType, WindowType
-from kitty.utils import get_editor, resolve_custom_file
+from kitty.utils import UnsafeURL, get_editor, resolve_custom_file, url_as_program_arg
 
 from ..tui.handler import result_handler
 
@@ -147,6 +148,11 @@ example:
 will open the matched path at the matched line number in vim in
 a new kitty tab. Note that in order to use :option:`--program` to copy or paste
 the provided arguments, you need to use the special value :code:`self`.
+Relative paths are prefixed with :code:`./` so that they cannot be mistaken for
+options or commands. Never use :code:`{path}` inside code that is interpreted by
+another program, for example, :code:`sh -c "vim {path}"`, as the path is text from
+the screen, so that would allow any program that can display text in the terminal to run
+commands. Pass it as a separate argument, instead.
 
 
 --url-prefixes
@@ -291,7 +297,10 @@ def linenum_process_result(data: dict[str, Any]) -> tuple[str, int]:
     for match, g in zip(data['match'], data['groupdicts']):
         path, line = g.get('path'), g.get('line')
         if path and line:
-            return path, int(line)
+            # path is untrusted text from the screen. Ensure it cannot be interpreted
+            # as an option (-c), an Ex command (+cmd) or a URL (term://cmd) by
+            # the editor. Absolute paths are left unchanged by join().
+            return os.path.join('.', path), int(line)
     return '', -1
 
 
@@ -437,7 +446,12 @@ def handle_result(args: list[str], data: dict[str, Any], target_window_id: int, 
                         elif text_type == 'path' and w is not None and w.handle_remote_path(m):
                             continue
                     if launch_args:
-                        boss.call_remote_control(self_window=w, args=tuple(launch_args + ([m] if isinstance(m, str) else m)))
+                        try:
+                            match_args = [url_as_program_arg(x) for x in ([m] if isinstance(m, str) else m)]
+                        except UnsafeURL as e:
+                            boss.show_error('Unsafe URL', str(e))
+                            continue
+                        boss.call_remote_control(self_window=w, args=tuple(launch_args + match_args))
                     else:
                         boss.open_url(m, program, cwd=cwd)
 
