@@ -130,7 +130,8 @@ Detailed list of changes
 - **Domains**: programs :doc:`keep running </kittens/daemon>` when kitty quits or
   is updated, and their windows come back as they were. Run them locally, over
   :ref:`ssh <domain_ssh>` or in :ref:`containers <domain_containers>` using
-  :option:`launch --domain` and reattach with :ac:`connect_domain` (:iss:`11109`)
+  :option:`launch --domain` and reattach with :ac:`connect_domain` or
+  ``kitten domain connect`` (:iss:`11109`)
 
 - **Much faster**: first frame appears sooner, output throughput is greatly
   improved, especially for non-ASCII text, and the scrollback uses less than half
@@ -243,7 +244,8 @@ Detailed list of changes
 .. rubric:: Security fixes
 
 - Add :opt:`harden_graphics_protocol` to block, or warn about, programs sending
-  images using files and shared memory without proving they can access them
+  images using files and shared memory without proving they can access them,
+  which allows them to query file existence
 
 - Fix command execution via malicious directory names in the ssh kitten and
   malicious file names in zsh completion (:pull:`11215`)
@@ -355,6 +357,9 @@ Detailed list of changes
 
 - Fix kitty quitting at startup when a Python script run by :code:`geninclude`
   in :file:`kitty.conf` calls :code:`sys.exit()`
+
+- kittens: Search for the config directory in the same order as kitty, using
+  :code:`XDG_CONFIG_DIRS` last
 
 
 0.51.1 [2026-11-23]
