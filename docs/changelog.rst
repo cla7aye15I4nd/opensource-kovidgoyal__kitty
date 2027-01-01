@@ -152,6 +152,11 @@ Detailed list of changes
 - **Choose apps**: :doc:`pick the application </kittens/choose-app>` to open files
   and URLs from a grid of icons, can replace :program:`xdg-open`
 
+- **Select tabs and windows visually**: :ac:`select_tab` now shows thumbnails of
+  the tabs in all OS windows, with search, in a popup. The new
+  :ac:`select_window` does the same for windows, see
+  :doc:`/kittens/choose-window`
+
 .. rubric:: More new features
 
 - Set :opt:`multi_key_hint_delay` to see the possible next keys when pausing
@@ -178,8 +183,8 @@ Detailed list of changes
 
 - Lower latency and CPU use, smoother OS window resizing
 
-- :ac:`select_tab` and the other actions that show a list to choose from: Show
-  the list 100 ms sooner, by not starting Python for it
+- Actions that show a list to choose from, such as :ac:`detach_window`: Show the
+  list 100 ms sooner, by not starting Python for it
 
 - Start kittens and ``kitten @`` commands faster
 
@@ -198,6 +203,9 @@ Detailed list of changes
 
 - Remote control: :option:`kitten @ launch --capture-output` to get the output
   and exit code of a program
+
+- Remote control: :ref:`kitten @ screenshot <at-screenshot>` can now capture
+  tabs and windows that are not visible
 
 - Linux: programs can disable the input method, for example in vim's normal
   mode (:iss:`10142`)
@@ -304,9 +312,16 @@ Detailed list of changes
 
 - choose-files kitten: match git's ignore rules, fix crashes and missing results
 
+- Fix completion of paths starting with ``~/`` in the save file prompt of the
+  choose-files kitten and in the prompts of the ask and remote_file kittens
+  (:pull:`11301`)
+
 - ssh kitten and shell integration: fix problems with user names containing
   ``@``, copying files, multi-line bash prompts, ``set -eu`` and working
   directories
+
+- ssh kitten: do not crash when generating a TOTP code with an invalid period or
+  number of digits, and report why a code could not be generated
 
 - Fix remote control commands, layout switching, desktop notifications and
   ``map`` with options
@@ -338,6 +353,11 @@ Detailed list of changes
 - ssh kitten: Fix :opt:`kitten-ssh.password` being sent instead of a code from
   :opt:`kitten-ssh.totp_secret` when asked for a one-time password
 
+- edit-in-kitty: Fix editing a file over SSH changing its owner and, on Linux,
+  removing its ACLs, and the edit being lost when the directory of the file is
+  not writable or the file name is very long. If saving fails for another
+  reason, keep the edited data in a temporary file
+
 - fish shell integration: Fix :envvar:`XDG_DATA_DIRS` no longer being a path
   variable in fish >= 4.10 (:iss:`11291`)
 
@@ -360,6 +380,46 @@ Detailed list of changes
 
 - kittens: Search for the config directory in the same order as kitty, using
   :code:`XDG_CONFIG_DIRS` last
+
+- kittens: Fix the Enter, arrow, Home, End, Page Up/Down, Insert and Delete keys
+  on the numeric keypad being ignored
+
+- unicode-input, choose-app, choose-files and choose-fonts kittens: Fix text
+  that is too long for one line being drawn over the lines above it as it is
+  typed, and the cursor being in the wrong place after a resize. In the
+  unicode-input kitten, also fix the table of characters scrolling the screen
+  or covering such text
+
+- kittens: Fix a line of text with a list of completions below it being redrawn
+  from the wrong line once the text wrapped
+
+- themes, choose-fonts and diff kittens: Fix a wrapped search line being drawn in
+  the wrong place after the window is resized or the cursor is moved to an earlier
+  line of it
+
+- choose-files kitten: Fix the global gitignore file not being used when the value
+  of ``core.excludesfile`` in :file:`~/.gitconfig` is quoted or followed by a
+  comment
+
+- choose-files kitten: Read git config files as git does when looking for
+  ``core.excludesfile``, handling comments after section headers, continued lines,
+  paths relative to the working tree and an empty value to disable the file
+
+- choose-files kitten: Follow ``include`` and ``includeIf`` directives in git
+  config files when looking for ``core.excludesfile``
+
+- kittens: Fix truncating text (and counting wrapped lines) to the wrong byte
+  offset, splitting multi-byte characters, or panicking when it contains
+  BEL-terminated OSC sequences, escaped escapes in ST-terminated sequences,
+  single-character escape codes, repeat sequences, bracketed paste markers,
+  characters that would combine across an escape code or invalid UTF-8
+
+- macOS: Clipboard protocol: Allow programs to copy files to and paste files from
+  native applications, such as Finder, using the ``text/uri-list`` MIME type
+  (:disc:`10317`)
+
+- kittens: Fix ``~`` not being expanded in paths when the ``HOME`` environment
+  variable is not set
 
 
 0.51.1 [2026-11-23]

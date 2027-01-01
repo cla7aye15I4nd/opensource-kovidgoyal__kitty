@@ -8,6 +8,7 @@ import (
 	"io"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/kovidgoyal/kitty/tools/utils"
 )
@@ -25,7 +26,7 @@ func (self *truncate_error) Error() string {
 type truncate_iterator struct {
 	w WCWidthIterator
 
-	pos, limit        int
+	limit             int
 	limit_exceeded_at *truncate_error
 }
 
@@ -34,21 +35,21 @@ func (self *truncate_iterator) handle_csi(csi []byte) error {
 		num_string := utils.UnsafeBytesToString(csi[:len(csi)-1])
 		n, err := strconv.Atoi(num_string)
 		if err == nil && n > 0 {
+			if self.limit_exceeded_at != nil {
+				return self.limit_exceeded_at
+			}
 			width_before_repeat := self.w.current_width
 			for ; n > 0; n-- {
 				self.w.handle_rune(self.w.prev_ch)
 				if self.w.current_width > self.limit {
-					return &truncate_error{pos: self.pos, width: width_before_repeat}
+					return &truncate_error{pos: self.w.parser.bytes_parsed - len(csi) - 2, width: width_before_repeat}
 				}
 			}
 		}
 	}
-	self.pos += len(csi) + 2
-	return nil
-}
-
-func (self *truncate_iterator) handle_st_terminated_escape_code(body []byte) error {
-	self.pos += len(body) + 4
+	// as in WCWidthIterator, runes do not combine across escape codes
+	self.w.can_combine = false
+	self.w.seg = 0
 	return nil
 }
 
@@ -67,27 +68,27 @@ func create_truncate_iterator() *truncate_iterator {
 	var ans truncate_iterator
 	ans.w.parser.HandleRune = ans.handle_rune
 	ans.w.parser.HandleCSI = ans.handle_csi
-	ans.w.parser.HandleOSC = ans.handle_st_terminated_escape_code
-	ans.w.parser.HandleAPC = ans.handle_st_terminated_escape_code
-	ans.w.parser.HandleDCS = ans.handle_st_terminated_escape_code
-	ans.w.parser.HandlePM = ans.handle_st_terminated_escape_code
-	ans.w.parser.HandleSOS = ans.handle_st_terminated_escape_code
+	ans.w.parser.HandleOSC = ans.w.handle_st_terminated
+	ans.w.parser.HandleAPC = ans.w.handle_st_terminated
+	ans.w.parser.HandleDCS = ans.w.handle_st_terminated
+	ans.w.parser.HandlePM = ans.w.handle_st_terminated
+	ans.w.parser.HandleSOS = ans.w.handle_st_terminated
 	return &ans
 }
 
 func (self *truncate_iterator) handle_rune(ch rune) error {
 	width := self.w.current_width
+	end := self.w.parser.rune_end // byte offset just after ch
 	self.w.handle_rune(ch)
 	if self.limit_exceeded_at != nil {
 		if self.w.current_width <= self.limit { // emoji variation selectors can cause width to decrease
-			return &truncate_error{pos: self.pos + len(string(ch)), width: self.w.current_width}
+			return &truncate_error{pos: end, width: self.w.current_width}
 		}
 		return self.limit_exceeded_at
 	}
 	if self.w.current_width > self.limit {
-		self.limit_exceeded_at = &truncate_error{pos: self.pos, width: width}
+		self.limit_exceeded_at = &truncate_error{pos: end - utf8.RuneLen(ch), width: width}
 	}
-	self.pos += len(string(ch))
 	return nil
 }
 

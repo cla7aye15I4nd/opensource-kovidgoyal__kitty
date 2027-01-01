@@ -47,7 +47,8 @@ func (self *RingBuffer[T]) Grow(new_size uint64) {
 	}
 	buf := make([]T, new_size)
 	if self.use_count > 0 {
-		self.ReadTillEmpty(buf)
+		// reading consumes the items, so restore the count afterwards
+		self.use_count = self.ReadTillEmpty(buf)
 	}
 	self.buffer = buf
 	self.read_pos = 0
@@ -64,7 +65,7 @@ func (self *RingBuffer[T]) WriteTillFull(p ...T) uint64 {
 	write_end := (self.read_pos + self.use_count + sz) % ssz
 	self.use_count += sz
 	p = p[:sz]
-	if tail <= write_end {
+	if tail < write_end {
 		copy(self.buffer[tail:], p)
 	} else {
 		first_write := ssz - tail

@@ -213,6 +213,49 @@ func TestMatchesParsedShortcutUnconditionalAlternateKey(t *testing.T) {
 	}
 }
 
+func TestKeypadKeysMatchShortcuts(t *testing.T) {
+	// As sent by the terminal in the keyboard mode used by kittens
+	for csi, spec := range map[string]string{
+		"57414u": "enter", "57414;5u": "ctrl+enter", "57414;129u": "enter", "57417u": "left", "57418u": "right",
+		"57419u": "up", "57420u": "down", "57421u": "page_up", "57422u": "page_down", "57423u": "home",
+		"57424u": "end", "57425u": "insert", "57426u": "delete", "57426;2u": "shift+delete",
+	} {
+		ev := KeyEventFromCSI(csi)
+		if ev == nil {
+			t.Fatalf("Failed to parse: %s", csi)
+		}
+		if !ev.MatchesPressOrRepeat(spec) {
+			t.Fatalf("%s does not match %s", ev, spec)
+		}
+		if !ev.MatchesPressOrRepeatWithFallback(spec, "") {
+			t.Fatalf("%s does not match %s without fallbacks", ev, spec)
+		}
+	}
+	ev := &KeyEvent{Type: PRESS, Key: "KP_ENTER"}
+	for _, spec := range []string{"ctrl+enter", "tab", "kp_left"} {
+		if ev.MatchesPressOrRepeat(spec) {
+			t.Fatalf("%s should not match %s", ev, spec)
+		}
+	}
+	// The other way around does not match
+	if (&KeyEvent{Type: PRESS, Key: "ENTER"}).MatchesPressOrRepeat("kp_enter") {
+		t.Fatal("enter should not match kp_enter")
+	}
+	// Keypad keys that generate text are not changed
+	if (&KeyEvent{Type: PRESS, Key: "KP_1", Text: "1"}).MatchesPressOrRepeat("end") {
+		t.Fatal("KP_1 should not match end")
+	}
+	// A shortcut for the keypad key itself is preferred over all others
+	for _, fallback := range []string{"", "shifted", "shifted,ascii"} {
+		if p := ev.MatchesPressOrRepeatPriorityWithFallback("kp_enter", fallback); p != 0 {
+			t.Fatalf("kp_enter should have priority 0, got %d", p)
+		}
+		if p := ev.MatchesPressOrRepeatPriorityWithFallback("enter", fallback); p != KeypadMatchPriority {
+			t.Fatalf("enter should have priority %d, got %d", KeypadMatchPriority, p)
+		}
+	}
+}
+
 func TestKeyEventEncodingRoundTrip(t *testing.T) {
 	for _, csi := range []string{"97u", "97:65;2u", "1103u", "1103:1071:122;2u", "270;5:3u", "128512u", "1;5A", "3~"} {
 		ev := KeyEventFromCSI(csi)

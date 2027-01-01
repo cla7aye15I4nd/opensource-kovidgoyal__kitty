@@ -4,6 +4,7 @@ package edit_in_kitty
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -98,7 +99,9 @@ func send_in_chunks(data string, send func(chunk_num int, chunk string)) {
 	}
 }
 
-func edit_loop(data_to_send string, kill_if_signaled bool, on_data OnDataCallback) (exit_code int, err error) {
+// before_kill is called when a signal is received, before the process kills
+// itself with that signal
+func edit_loop(data_to_send string, before_kill func(), on_data OnDataCallback) (exit_code int, err error) {
 	lp, err := loop.New(loop.NoAlternateScreen, loop.NoRestoreColors, loop.NoMouseTracking)
 	if err != nil {
 		return
@@ -282,14 +285,10 @@ func edit_loop(data_to_send string, kill_if_signaled bool, on_data OnDataCallbac
 		return 1, tui.Canceled
 	}
 
-	ds := lp.DeathSignalName()
-	if ds != "" {
+	if lp.DeathSignalName() != "" {
 		fmt.Print(abort_msg())
-		if kill_if_signaled {
-			lp.KillIfSignalled()
-			return
-		}
-		return 1, &tui.KilledBySignal{Msg: fmt.Sprint("Killed by signal: ", ds), SignalName: ds}
+		before_kill()
+		lp.KillIfSignalled()
 	}
 	return
 }
@@ -330,6 +329,54 @@ func launch_args(cmd *cli.Command, args []string) []string {
 		}
 	}
 	return ans
+}
+
+// file_saver writes edited data to path. If that fails, the data is kept in a
+// temporary file so that the edit is not lost, and err is set until a later save
+// succeeds.
+type file_saver struct {
+	path, recovery_path string
+	perm                fs.FileMode
+	err                 error
+}
+
+func (self *file_saver) save(_ string, data []byte) error {
+	err := utils.UpdateFileContents(self.path, data, self.perm)
+	if err == nil {
+		if self.recovery_path != "" {
+			os.Remove(self.recovery_path)
+		}
+		self.recovery_path, self.err = "", nil
+		return nil
+	}
+	self.err = fmt.Errorf("Failed to write data to %s with error: %w", self.path, err)
+	// Keep the copy from an earlier save until the new one is complete
+	new_path, err := write_temporary_file(data)
+	if err != nil {
+		if self.recovery_path != "" {
+			self.err = fmt.Errorf("%w\nThe data from an earlier save is in: %s", self.err, self.recovery_path)
+		}
+		return self.err
+	}
+	if self.recovery_path != "" {
+		os.Remove(self.recovery_path)
+	}
+	self.recovery_path = new_path
+	self.err = fmt.Errorf("%w\nThe edited data was saved to: %s", self.err, self.recovery_path)
+	return nil
+}
+
+func write_temporary_file(data []byte) (path string, err error) {
+	f, err := os.CreateTemp("", "edit-in-kitty-")
+	if err != nil {
+		return "", err
+	}
+	_, err = f.Write(data)
+	if err = errors.Join(err, f.Close()); err != nil {
+		os.Remove(f.Name())
+		return "", err
+	}
+	return f.Name(), nil
 }
 
 func edit_in_kitty(path string, cmd *cli.Command, opts *Options) (exit_code int, err error) {
@@ -379,14 +426,17 @@ func edit_in_kitty(path string, cmd *cli.Command, opts *Options) (exit_code int,
 	add("file_inode", fmt.Sprintf("%d:%d:%d", s.Dev, s.Ino, s.Mtim.Nano()))
 	add_encoded("file_data", utils.UnsafeBytesToString(file_data))
 	fmt.Println("Waiting for editing to be completed, press Esc to abort...")
-	write_data := func(data_type string, rdata []byte) (err error) {
-		err = utils.AtomicWriteFile(path, bytes.NewReader(rdata), fs.FileMode(s.Mode).Perm())
-		if err != nil {
-			err = fmt.Errorf("Failed to write data to %s with error: %w", path, err)
+	saver := file_saver{path: path, perm: fs.FileMode(s.Mode).Perm()}
+	// The code below does not run if a signal is received
+	report_failed_save := func() {
+		if saver.err != nil {
+			fmt.Fprintln(os.Stderr, saver.err)
 		}
-		return
 	}
-	exit_code, err = edit_loop(data.String(), true, write_data)
+	exit_code, err = edit_loop(data.String(), report_failed_save, saver.save)
+	if saver.err != nil {
+		return 1, saver.err
+	}
 	if err != nil {
 		if err == tui.Canceled {
 			return 1, err

@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"sync"
 )
 
 var _ = fmt.Print
@@ -27,8 +26,3 @@ type IgnoreFile interface {
 }
 
 func NewGitignore() IgnoreFile { return &Gitignore{} }
-
-// The global gitignore from ~/.config/git/ignore
-var GlobalGitignore = sync.OnceValue(func() IgnoreFile {
-	return get_global_gitignore()
-})
