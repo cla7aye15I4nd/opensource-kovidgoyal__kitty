@@ -141,7 +141,9 @@ Detailed list of changes
   fallback to OpenGL and even CPU rendering, see :opt:`gpu_driver`
 
 - **Floating windows**: float a window over another window, a tab or the OS
-  window with :code:`launch --type=float-window|tab|os-window`
+  window with :code:`launch --type=float-window|tab|os-window`. Floats can
+  :option:`take the place <launch --float-spec>` of the last normal window in a
+  tab, when it closes
 
 - **A new pager** for the scrollback, :doc:`replacing less </kittens/pager>`:
   images, incremental search, hyperlinks, live output and re-wrapping on resize
@@ -325,6 +327,12 @@ Detailed list of changes
 
 - Fix remote control commands, layout switching, desktop notifications and
   ``map`` with options
+
+- :ac:`close_window_with_confirmation`: Also ask about programs running in the
+  docked and floating windows that close with the window
+
+- Fix custom kittens run via a :code:`map` not having the :code:`sys` and
+  :code:`os` modules available, unlike when run via :code:`kitty +kitten`
 
 - Fix color mapping for colors in OKLCH and CIE LAB formats to match the CSS
   spec exactly, as documented

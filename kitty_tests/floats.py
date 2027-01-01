@@ -21,7 +21,20 @@ from .base import BaseTest
 
 if TYPE_CHECKING:
     from kitty.boss import Boss
-from .docks import CELL_HEIGHT, CELL_WIDTH, DECORATION, VIEWPORT, CountingWindow, OSWindowTab, OSWindowTabManager, dock_spec, make_layout, make_windows, rect
+from .docks import (
+    CELL_HEIGHT,
+    CELL_WIDTH,
+    DECORATION,
+    VIEWPORT,
+    CountingWindow,
+    OSWindowTab,
+    OSWindowTabManager,
+    add_dock,
+    dock_spec,
+    make_layout,
+    make_windows,
+    rect,
+)
 
 
 def add_float(layout, windows, win_id, size='50%x50%', anchor='center', offset='0,0', focusable=True, owner=None, title_bar=False):
@@ -130,6 +143,8 @@ class TestFloats(BaseTest):
             # A modal window keeps the focus, so it must be able to take it
             'modal=yes focusable=no',
             'focusable=no modal=yes',
+            'on-last-window-close=maybe',
+            'modal=yes on-last-window-close=promote',
         ):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 parse_float_spec(bad)
@@ -173,6 +188,7 @@ class TestFloats(BaseTest):
                 'shadow_offset': '0,0',
                 'modal': False,
                 'cascade': '0,0',
+                'on_last_window_close': 'close',
                 'spec': 'size=40x50% anchor=bottom offset=-3,2 opacity=0.75 focusable=no title-bar=yes',
             },
         )
@@ -183,6 +199,10 @@ class TestFloats(BaseTest):
         opts = parse_launch_args(parse_float_spec().as_launch_args('os-window'))[0]
         self.ae(opts.type, 'float-os-window')
         self.ae(parse_float_spec(*opts.float_spec), FloatSpec())
+        spec = parse_float_spec('size=10x5 on-last-window-close=promote')
+        self.ae(spec.as_spec_string, 'size=10x5 on-last-window-close=promote')
+        self.ae(parse_float_spec(*parse_launch_args(spec.as_launch_args('tab'))[0].float_spec), spec)
+        self.ae(parse_float_spec('on-last-window-close=close', base=spec).as_spec_string, 'size=10x5')
         # Modal windows
         spec = parse_float_spec('size=10x5 modal=yes')
         self.assertTrue(spec.modal)
@@ -508,6 +528,106 @@ class TestFloats(BaseTest):
             boss.mark_window_for_close.assert_not_called()
             remove(windows.id_map[1])
             self.ae([c.args[0] for c in boss.mark_window_for_close.call_args_list], [tab_float])
+
+    def test_promoting_floats(self):
+        promote = 'size=10x5 on-last-window-close=promote'
+
+        def setup(*specs, num_windows=1):
+            tab, q, windows = self.make_float_tab(num_windows)
+            tab.post_window_removal_update = tab.relayout
+            for name in ('remove_window', 'detach_window'):
+                setattr(tab, name, getattr(RealTab, name).__get__(tab))
+            return tab, windows, [self.add_tab_float(tab, 10 + i, spec) for i, spec in enumerate(specs)]
+
+        def remove(tab, *removed):
+            boss = SimpleNamespace(mark_window_for_close=Mock())
+            with patch('kitty.tabs.remove_window'), patch('kitty.tabs.get_boss', return_value=boss):
+                for w in removed:
+                    tab.remove_window(w)
+            return [c.args[0] for c in boss.mark_window_for_close.call_args_list]
+
+        def state(windows):
+            return [w.id for g in windows.groups for w in g], [w.id for g in windows.tab_floats for w in g]
+
+        # Only one float is promoted, everything else in the tab remains
+        tab, windows, (a, b, c) = setup(promote, 'size=10x5', promote, num_windows=2)
+        dock = add_dock(tab.current_layout, windows, 20)
+        first, second = windows.id_map[1], windows.id_map[2]
+        tab.set_active_window(first)
+        self.ae(remove(tab, second), [])
+        self.ae(state(windows), ([1], [10, 11, 12]))
+        tab.set_active_window(a)
+        tab.set_active_window(first)
+        self.ae(remove(tab, first), [])
+        self.ae(state(windows), ([10], [11, 12]))  # the most recently focused one
+        group = windows.groups[0]
+        self.assertFalse(group.is_attached)
+        self.assertIsNone(group.floating)
+        self.assertIs(windows.active_window, a)
+        self.assertTrue(a.focused)
+        # It uses all the space apart from the dock
+        self.ae(region_of(a)[:3], (0, 0, 1000))
+        self.assertTrue(dock.is_visible_in_layout)
+        # Now it is the last normal window
+        self.ae(remove(tab, a), [])
+        self.ae(state(windows), ([12], [11]))
+        self.ae({w.id for w in remove(tab, c)}, {11, 20})
+
+        # A float that has the focus keeps it, along with its overlays
+        tab, windows, (a, b) = setup(promote, promote)
+        overlay = CountingWindow(15)
+        tab.current_layout.add_window(windows, overlay, overlay_for=a.id)
+        self.assertIs(windows.active_window, overlay)
+        self.ae(remove(tab, windows.id_map[1]), [])
+        self.ae(state(windows), ([10, 15], [11]))
+        self.assertIs(windows.active_window, overlay)
+        self.assertIsNone(windows.active_attached)
+
+        # The focus stays in a float that is not promoted
+        tab, windows, (a, b) = setup(promote, 'size=10x5')
+        self.ae(remove(tab, windows.id_map[1]), [])
+        self.ae(state(windows), ([10], [11]))
+        self.assertIs(windows.active_window, b)
+
+        # Hidden floats are promoted only if there are no others, and are then shown
+        tab, windows, (a, b) = setup(promote, promote + ' hidden=yes')
+        self.ae(remove(tab, windows.id_map[1]), [])
+        self.ae(state(windows), ([10], [11]))
+        self.assertFalse(b.is_visible_in_layout)
+        self.ae(remove(tab, a), [])
+        self.ae(state(windows), ([11], []))
+        self.assertTrue(b.is_visible_in_layout)
+        self.assertIs(windows.active_window, b)
+
+        # When the whole tab is being closed nothing is promoted
+        tab, windows, (a, b) = setup(promote, promote)
+        for w in windows:
+            w.marked_for_close = True
+        b.marked_for_close = False
+        self.assertIs(windows.float_to_promote(), windows.group_for_window(b))
+        b.marked_for_close = True
+        self.ae({w.id for w in remove(tab, windows.id_map[1])}, {10, 11})
+        self.ae(state(windows), ([], [10, 11]))
+
+        # Moving the last window to another tab takes only the floats over it along
+        tab, windows, (a,) = setup(promote)
+        owned = add_float(tab.current_layout, windows, 16, owner=windows.groups[0])
+        main = windows.id_map[1]
+        with patch('kitty.tabs.detach_window'), patch('kitty.tabs.get_boss') as boss:
+            detached = tab.detach_window(main)
+            boss.return_value.mark_window_for_close.assert_not_called()
+        self.ae(detached.windows, (main,))
+        self.ae([ws for _, ws in detached.floats], [(owned,)])
+        self.ae(state(windows), ([10], []))
+
+    def test_mark_window_for_close_sets_flag(self):
+        from kitty.boss import Boss
+
+        boss = SimpleNamespace(child_monitor=Mock(), active_window=None, window_id_map={})
+        w = CountingWindow(1)
+        Boss.mark_window_for_close.__get__(boss)(w)
+        self.assertTrue(w.marked_for_close)
+        boss.child_monitor.mark_for_close.assert_called_once_with(1)
 
     def test_close_other_windows_keeps_active_attached_window(self):
         self.patch_c_calls()
@@ -1587,6 +1707,74 @@ class TestFloats(BaseTest):
         # Programs in modal windows created by launch are
         self.ae(msg([window('kitten', True), window('vim')])[1], 1)
 
+    def test_close_confirmation_counts_attached_windows(self):
+        from kitty.boss import Boss
+
+        tab, q, windows = self.make_float_tab(2)
+        tabs = [tab, None]
+        tab.tab_manager_ref = lambda: tabs
+        first, second = windows
+        tab_float = self.add_tab_float(tab, 10, 'hidden=yes')
+        owned = add_float(q, windows, 11, owner=windows.groups[0])
+        dock = add_dock(q, windows, 12, owner=windows.groups[0])
+        for w in windows:
+            w.tabref = lambda: tab
+            w.is_kitty_popup = w.close_confirmed = w.has_running_program = False
+            w.child = SimpleNamespace(foreground_cmdline=[f'prog{w.id}'], background_processes=[])
+        boss = SimpleNamespace(window_for_dispatch=None, confirm=Mock(), mark_window_for_close=Mock(), window_id_map=windows.id_map)
+        for name in (
+            '_windows_closed_with_window',
+            '_windows_closed_with_tab',
+            'close_windows_with_confirmation_msg',
+            'close_window_with_confirmation',
+            'handle_close_window_confirmation',
+        ):
+            setattr(boss, name, getattr(Boss, name).__get__(boss))
+
+        def closed_with(w):
+            return {x.id for x in boss._windows_closed_with_window(w)}
+
+        self.ae(closed_with(first), {1, 11, 12})
+        self.ae(closed_with(second), {2})
+        self.ae(closed_with(tab_float), {10})
+        # A window with an overlay does not take anything with it
+        overlay = CountingWindow(13)
+        q.add_window(windows, overlay, overlay_for=first.id)
+        overlay.tabref = lambda: tab
+        self.ae((closed_with(first), closed_with(overlay)), ({1}, {13}))
+        windows.remove_window(overlay)
+
+        def confirm(w):
+            boss.confirm.reset_mock()
+            boss.mark_window_for_close.reset_mock()
+            boss.window_for_dispatch = w
+            boss.close_window_with_confirmation(ignore_shell=True)
+            return boss.confirm.call_args.args[0] if boss.confirm.called else ''
+
+        self.ae(confirm(first), '')
+        boss.mark_window_for_close.assert_called_once_with(first)
+        owned.has_running_program = True
+        msg = confirm(first)
+        self.assertIn('prog11', msg)
+        self.assertIn('the 2 docked or floating windows', msg)
+        boss.mark_window_for_close.assert_not_called()
+        self.ae(confirm(second), '')
+        boss.handle_close_window_confirmation(True, first.id)
+        self.ae({w.id for w in windows if w.close_confirmed}, {1, 11, 12})
+        # The last normal window takes the docks and floats of the tab with it
+        for w in (owned, dock, first):
+            windows.remove_window(w)
+        self.ae(closed_with(second), {2, 10})
+        self.ae(confirm(second), '')
+        tab_float.has_running_program = True
+        msg = confirm(second)
+        self.assertIn('prog10', msg)
+        self.assertIn('the docked or floating window that', msg)
+        # unless one of the floats is promoted
+        promoted = self.add_tab_float(tab, 14, 'on-last-window-close=promote')
+        self.ae(closed_with(second), {2})
+        windows.remove_window(promoted)
+
     def test_close_confirmation_counts_background_windows(self):
         from kitty.boss import Boss
 
@@ -2219,20 +2407,36 @@ class TestFloats(BaseTest):
         # Whether a window is modal cannot be changed, and a modal window must stay focusable
         m = self.add_tab_float(tab, 12, 'size=10x5 modal=yes')
         mg = windows.group_for_window(m)
-        for bad in (['modal=no'], ['focusable=no']):
+        for bad in (['modal=no'], ['focusable=no'], ['on-last-window-close=promote']):
             with self.subTest(bad=bad), self.assertRaises(RemoteControlErrorWithoutTraceback):
                 run(bad, m)
         self.assertTrue(tab.set_float_spec(m, parse_float_spec('size=12x5')))
         self.ae(mg.floating, parse_float_spec('size=12x5 modal=yes'))
+        # Only windows floating over a tab can be promoted
+        run(['on-last-window-close=promote'], f)
+        self.ae(fg.floating.on_last_window_close, 'promote')
+        owned = add_float(q, windows, 13, owner=windows.groups[0])
+        owned.tabref = lambda: tab
+        with self.assertRaises(RemoteControlErrorWithoutTraceback):
+            run(['on-last-window-close=promote'], owned)
 
     def test_launch_with_invalid_float_spec(self):
         from kitty.rc.base import PayloadGetter, RemoteControlErrorWithoutTraceback
         from kitty.rc.launch import launch
 
-        payload = PayloadGetter(launch, {'type': 'float-tab', 'float_spec': ['size=bad']})
-        with patch('kitty.rc.launch.do_launch') as do_launch, self.assertRaises(RemoteControlErrorWithoutTraceback):
-            launch.response_from_kitty(cast('Boss', None), None, payload)
-        do_launch.assert_not_called()
+        for window_type, spec in (
+            ('float-tab', 'size=bad'),
+            ('float-window', 'on-last-window-close=promote'),
+            ('float-os-window', 'on-last-window-close=promote'),
+        ):
+            payload = PayloadGetter(launch, {'type': window_type, 'float_spec': [spec]})
+            with (
+                self.subTest(window_type=window_type, spec=spec),
+                patch('kitty.rc.launch.do_launch') as do_launch,
+                self.assertRaises(RemoteControlErrorWithoutTraceback),
+            ):
+                launch.response_from_kitty(cast('Boss', None), None, payload)
+            do_launch.assert_not_called()
 
     def test_float_match_states(self):
         tab, q, windows = self.make_float_tab()
