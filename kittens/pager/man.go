@@ -259,8 +259,12 @@ func (self *app) show_man_document(d *document) error {
 }
 
 // Go back to the page shown before the one opened last, or with a count, that
-// many pages, as far as there are pages to go back to
+// many pages, as far as there are pages to go back to, or from a file opened
+// from the listing of an archive or folder to the listing, see archive.go
 func (self *app) man_back(count int) error {
+	if done, err := self.back_to_listing(count); done || err != nil {
+		return err
+	}
 	n := len(self.man.back)
 	if n == 0 {
 		self.message = "No page to go back to"
@@ -394,7 +398,8 @@ func (self *app) open_at_cursor(serial uint32) error {
 	if l := self.link_at(vs.x, vs.y); l.url != "" {
 		msg, err := self.open_url(l.url, l.text, serial)
 		if err != nil {
-			return err
+			// returning it would quit the pager
+			msg = err.Error()
 		}
 		self.message = msg
 		return self.draw()

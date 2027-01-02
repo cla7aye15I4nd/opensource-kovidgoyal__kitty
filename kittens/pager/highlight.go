@@ -25,6 +25,8 @@ type highlight_spec struct {
 	// The name, alias or file extension of the language of the text, empty
 	// to detect it, when the text is highlighted only if it is source code
 	syntax string
+	// Whether path is that of the input even if it is a stream, as for a file in an archive
+	is_named bool
 }
 
 // The text of a document that is highlighted, before it was, with the
@@ -122,7 +124,7 @@ func (self *app) highlight_failed(d *document, spec highlight_spec, err error) {
 		return
 	}
 	err = fmt.Errorf("Could not highlight the syntax as %s: %w", spec.syntax, err)
-	d.highlight_error.Store(&err)
+	d.background_error.Store(&err)
 	self.on_input_changed(d)
 }
 
@@ -169,7 +171,7 @@ func (self *app) rehighlight(d *document) {
 	case err != nil && h.styled:
 		// it stays in the colors it was highlighted in, the error is shown
 		err = fmt.Errorf("Could not highlight %s again: %w", h.path, err)
-		d.highlight_error.Store(&err)
+		d.background_error.Store(&err)
 	case err != nil:
 		// it is not source code, or not of the language given
 		d.highlighted.Store(nil)
@@ -193,9 +195,9 @@ func (self *app) rehighlight_all() {
 	if self.filter != nil {
 		docs = append(docs, self.filter.base)
 	}
-	for _, d := range self.files.docs {
-		if d != nil && !slices.Contains(docs, d) {
-			docs = append(docs, d)
+	for _, f := range self.files.files {
+		if f.doc != nil && !slices.Contains(docs, f.doc) {
+			docs = append(docs, f.doc)
 		}
 	}
 	for _, d := range docs {

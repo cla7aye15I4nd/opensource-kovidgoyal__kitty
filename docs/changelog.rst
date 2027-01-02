@@ -146,7 +146,10 @@ Detailed list of changes
   tab, when it closes
 
 - **A new pager** for the scrollback, :doc:`replacing less </kittens/pager>`:
-  images, incremental search, hyperlinks, live output and re-wrapping on resize
+  images, incremental search, hyperlinks, live output and re-wrapping on resize.
+  It also shows :ref:`image files <pager_image_files>`, :ref:`archives
+  <pager_archives>`, :ref:`folders <pager_folders>` and :ref:`binary files
+  <pager_binary_files>`
 
 - **Right-to-left text**: Arabic, Hebrew and other :ref:`bidirectional text
   <bidi_support>`
@@ -177,8 +180,7 @@ Detailed list of changes
   faster, use no CPU when idle if static, and tune the ``bloom`` shader, for
   example to keep white text crisp
 
-- Faster, more accurate syntax highlighting in the diff, pager and choose-files
-  kittens
+- Faster, more accurate syntax highlighting in the diff and choose-files kittens
 
 - Images now stay with their text when the window or font is resized
   (:iss:`9285`)
@@ -192,16 +194,27 @@ Detailed list of changes
 
 - unicode-input kitten: Open and search for characters by name faster
 
-- pager kitten: Search text that has formatting, hyperlinks, tabs or characters
-  that are not ASCII faster
+- icat, diff and choose-files kittens: Fix animations with frames that replace
+  pixels with transparent ones being drawn incorrectly
 
 - hints kitten: Find and draw matches in large amounts of text faster
+
+- choose-files kitten: Limit the memory and time used to preview maliciously
+  crafted archives
+
+- diff kitten: Replace bidirectional control characters, which can be used to
+  make changes to code look harmless
+
+- Kittens: Replace bidirectional control characters when showing file names and
+  other untrusted text, so that they cannot be used to make names look like other names
 
 - Kittens: Draw the screen with fewer, larger writes to the terminal
 
 - :doc:`Remote file kitten </kittens/remote_file>`: Open the file in an editor on
   the remote computer, without downloading it. The command to run can be set per
   host with :opt:`kitten-ssh.remote_file_command`
+
+- diff kitten: Show diffs of directories, many files and large files faster
 
 - Remote control: :option:`kitten @ launch --capture-output` to get the output
   and exit code of a program
@@ -267,6 +280,16 @@ Detailed list of changes
 - hints kitten: Fix text on the screen being able to run commands in the editor
   when opened as a file name and line number with :sc:`goto_file_line`
 
+- fish: Fix text on the screen being able to run commands in the shell when
+  opened as a file name and line number with the hints kitten, and malicious
+  file names being able to run commands when dropped, pasted or inserted at the
+  shell prompt
+
+- ssh kitten: Fix the arguments of programs run on the remote computer via
+  :option:`launch --cwd`:code:`=current` and similar not being quoted, which
+  allowed text on the screen to run commands there, when opened in a new tab or
+  window with the hints kitten
+
 - remote_file kitten: Fix a crafted hyperlink being able to run commands on the
   remote computer, when the login shell there is fish, csh or tcsh and the file
   is edited, opened or saved
@@ -306,6 +329,11 @@ Detailed list of changes
 - diff kitten: fix search, copying, rename detection, highlighting and symlinks
   (:pull:`11268`)
 
+- diff kitten: Fix crashes in narrow windows, when quitting while images are
+  being resized, when the color scheme or number of context lines changes and
+  with lone carriage returns when :opt:`kitten-diff.diff_cmd` is ``diff``. Also
+  fix images sometimes never being shown
+
 - Fix overlapping :opt:`symbol_map` and :opt:`narrow_symbols` ranges sometimes
   using an earlier rule or causing an error (:pull:`11278`)
 
@@ -331,8 +359,8 @@ Detailed list of changes
 - :ac:`close_window_with_confirmation`: Also ask about programs running in the
   docked and floating windows that close with the window
 
-- Fix custom kittens run via a :code:`map` not having the :code:`sys` and
-  :code:`os` modules available, unlike when run via :code:`kitty +kitten`
+- Fix custom kittens run via a :code:`map` not having the :code:`sys`, :code:`os`
+  and :code:`__file__` globals available, unlike when run via :code:`kitty +kitten`
 
 - Fix color mapping for colors in OKLCH and CIE LAB formats to match the CSS
   spec exactly, as documented
@@ -422,12 +450,24 @@ Detailed list of changes
   single-character escape codes, repeat sequences, bracketed paste markers,
   characters that would combine across an escape code or invalid UTF-8
 
+- Fix matching query parsing silently replacing a field's value with a
+  following quoted word (for example, ``id:1 "2"``, ``title:foo "bar"``, or
+  ``env:FOO=""`` matching any window with an environment variable), and
+  treating quoted ``"and"``, ``"or"``, or ``"not"`` as boolean operators. Such
+  queries are now an error, quote the entire value instead, for example:
+  ``env:"FOO=some value"``
+
 - macOS: Clipboard protocol: Allow programs to copy files to and paste files from
   native applications, such as Finder, using the ``text/uri-list`` MIME type
   (:disc:`10317`)
 
 - kittens: Fix ``~`` not being expanded in paths when the ``HOME`` environment
   variable is not set
+
+- Linux: Fix the program running in a window not being detected when its process
+  name contains spaces, as with tmux, or when any process on the system has a name
+  that is not valid UTF-8. This caused the wrong working directory to be used for
+  new windows and signals to be sent to the shell instead of the program
 
 
 0.51.1 [2026-11-23]

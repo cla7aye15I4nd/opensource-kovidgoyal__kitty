@@ -38,6 +38,15 @@ Some of its features:
 * Show images, both those transmitted in the text and, as the
   :opt:`scrollback_pager` of kitty, those of the scrollback
 
+* Show image files, such as PNG, JPEG, GIF, WebP, JPEG XL, TIFF and BMP, as
+  :ref:`images <pager_image_files>`, playing animations, and SVG, if :program:`rsvg-convert` is installed, in terminals that support the
+  :doc:`graphics protocol </graphics-protocol>`
+
+* Show the files in :ref:`archives <pager_archives>`, such as zip and tar files,
+  and in :ref:`folders <pager_folders>`, and open them by clicking them, and show compressed files decompressed
+
+* Show other binary files as :ref:`hex dumps <pager_binary_files>`
+
 * Highlight the syntax of source code files, of :file:`kitty.conf` and the
   other config files of kitty, and of :ref:`session files <sessions>`, with
   :program:`pygments` style color schemes, for light and dark terminals
@@ -84,6 +93,114 @@ As in :program:`less`:
 
 The keys can be changed in :file:`pager.conf`, see :ref:`below
 <pager_configuration>`.
+
+
+.. _pager_image_files:
+
+Image files
+--------------
+
+.. versionadded:: 1.0.0
+
+A file that is an image is shown as the image, if the terminal supports
+the :doc:`graphics protocol </graphics-protocol>`, otherwise it is shown as a
+:ref:`hex dump <pager_binary_files>`::
+
+    kitten pager photo.jpg notes.txt screenshot.png
+
+The type of a file is detected from its data, not its name. Images larger than
+the window are scaled down to fit in it. Press :kbd:`-` then :kbd:`S`, which for
+text switches between wrapping and cutting lines, to see the image at its full
+size, scrolling it as text is scrolled, and again to go back. Use
+:option:`--chop-long-lines <kitty +kitten pager --chop-long-lines>` to start at
+full size. Saving, with :kbd:`s`, saves a copy of the image file. Animations are
+played, in a loop. Images can also be piped to the pager, they are shown once all of their data
+is read::
+
+    git show HEAD:logo.png | kitten pager
+
+SVG images are shown as images if the :program:`rsvg-convert` program, from
+`librsvg <https://gitlab.gnome.org/GNOME/librsvg>`__, is installed, otherwise, or
+with :option:`--syntax=xml <kitty +kitten pager --syntax>`, as text, with its
+syntax highlighted. Other files that an SVG image refers to are not loaded.
+Compressed, SVGZ, images are shown in the same way, decompressed.
+
+Use :opt:`kitten-pager.show_as` to
+show some, or all, image formats as hex dumps or text instead.
+
+
+.. _pager_archives:
+
+Archives and compressed files
+---------------------------------
+
+.. versionadded:: 1.0.0
+
+An archive is shown as a list of the files in it, as in :program:`vim`. Click a
+file to open it, or press :kbd:`o` and then its label, or press :kbd:`Enter`, or
+:kbd:`K`, on it in :ref:`cursor mode <pager_cursor_mode>`. It is opened as the
+file after the archive, so :code:`:n` and :code:`:N`, see :ref:`pager_commands`,
+go to it and back, as does :kbd:`ctrl+t`, which goes back to the archive from any of its
+files. Files in archives are shown as any other file is, highlighted, as images, as
+hex dumps, or, if they are archives themselves, as a list::
+
+    kitten pager source.tar.gz
+    curl -L https://example.com/some.zip | kitten pager
+
+Zip, RAR and tar archives are supported, tar archives also when they are compressed with
+:program:`gzip`, :program:`bzip2`, :program:`xz` or :program:`zstd`. They are
+detected from their data, not their names, so files such as :file:`.docx`,
+:file:`.jar` and :file:`.epub`, which are zip archives, are shown as lists too.
+Clicking a folder in an archive shows a list of only what is in that folder.
+Nothing is extracted to disk. To get to a file in a compressed tar archive, all that is before it
+must be decompressed, which can take a while for large :program:`xz` and
+:program:`bzip2` ones. Encrypted files cannot be opened. An archive that is piped
+to the pager is shown once all of it is read.
+
+Other files compressed with these programs, such as :file:`some.log.gz`, are
+shown decompressed. No more than 1 GiB is unpacked from a file, and no more than
+about a million files are listed. Going back with :kbd:`ctrl+t` from a file that is
+still being unpacked stops that.
+
+Use :opt:`kitten-pager.show_as` to show archives or compressed files as hex dumps instead.
+
+
+.. _pager_folders:
+
+Folders
+----------
+
+.. versionadded:: 1.0.0
+
+A folder is shown as a list of the files and folders directly in it, which are
+opened in the same way as the files in :ref:`archives <pager_archives>`, with
+:kbd:`ctrl+t` going back to the folder. Use :code:`:e` to read it again::
+
+    kitten pager some-folder
+
+Only files and folders, and symbolic links to them, can be opened from the list,
+not things such as named pipes and devices. No more than about a million of the
+files in a folder are listed. In :ref:`secure mode
+<pager_secure_mode>` the list is shown, but nothing in it can be opened, unless
+:code:`examine` is allowed.
+
+
+.. _pager_binary_files:
+
+Binary files
+---------------
+
+.. versionadded:: 1.0.0
+
+A file that is neither text, an image nor an :ref:`archive <pager_archives>` is shown as a hex dump, in the format
+of :code:`hexdump -C`: the offset of each row of bytes, the bytes, and the
+ASCII characters they are. A dump is text, so it can be searched, such as for
+:code:`7f 45`, copied and saved. Text that continues in the next row is not found by
+searches. Only the first 128 MiB of a file are shown. A file is binary if it has
+NUL bytes, or many control codes, near its start. To show such files as text, use
+:opt:`kitten-pager.show_as`. Data piped to the pager is
+shown as a hex dump too, if what comes first is binary. It can have some NUL bytes,
+so the output of commands such as :code:`find -print0` is shown as text.
 
 
 .. _pager_continuous_scrolling:
@@ -134,6 +251,7 @@ Keys                                        Action
 :kbd:`o`                                    Move the cursor to the other end of the selection
 :kbd:`iw` :kbd:`aw` :kbd:`iW` :kbd:`aW`     Select the word of the cursor, or with the blanks next to it, or the WORD
 :kbd:`y`                                    Copy the selection to the clipboard
+:kbd:`Enter`                                Copy the selection, or open the file of an :ref:`archive <pager_archives>` or :ref:`folder <pager_folders>` at the cursor, or move down
 :kbd:`yy` :kbd:`Y`                          Copy the line of the cursor to the clipboard
 :kbd:`y` and a move                         Copy the text the move goes over, such as :kbd:`yw`, :kbd:`y$` or :kbd:`yiw`
 :kbd:`Esc`                                  Stop selecting, or leave cursor mode
@@ -307,6 +425,10 @@ message instead, and are not listed in the help. The features, with the names :p
     Opening hyperlinks with the program of :option:`--open-link-with <kitty
     +kitten pager --open-link-with>`, they are opened by asking the terminal to
     open them instead
+
+``lessopen``
+    Running :program:`rsvg-convert` to show SVG images, they are shown as text
+    instead, see :ref:`pager_image_files`
 
 ``lesskey``
     Running programs with :code:`geninclude` in :file:`pager.conf`,

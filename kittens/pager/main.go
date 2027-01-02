@@ -4,6 +4,7 @@ package pager
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"os"
@@ -33,6 +34,9 @@ func load_config(opts *Options) (*Config, error) {
 	if _, err := parse_jump_target(ans.Jump_target); err != nil {
 		return nil, err
 	}
+	if _, err := parse_show_as(ans.Show_as); err != nil {
+		return nil, err
+	}
 	if _, err := status_style_for(ans); err != nil {
 		return nil, err
 	}
@@ -59,10 +63,10 @@ func main(_ *cli.Command, opts *Options, args []string) (rc int, err error) {
 		}
 	} else {
 		if input_file, err = os.Open(args[0]); err != nil {
-			return 1, err
+			return 1, cli.UntrustedError{Err: err}
 		}
 		if tty.IsTerminal(input_file.Fd()) {
-			return 1, fmt.Errorf("%s is a terminal not paging it", args[0])
+			return 1, cli.UntrustedError{Err: fmt.Errorf("%s is a terminal not paging it", args[0])}
 		}
 		name = args[0]
 	}
@@ -84,6 +88,17 @@ func main(_ *cli.Command, opts *Options, args []string) (rc int, err error) {
 		return 1, err
 	}
 	in_opts := input_options{follow: opts.Follow, wrap_markers: opts.WrapMarkers, live: opts.LiveInput, man_links: opts.Role == "man"}
+	// it is checked when the config is loaded, see load_config()
+	in_opts.handling, _ = parse_show_as(conf.Show_as)
+	in_opts.handling.other_files = disabled&feature_examine == 0
+	if syntax == "" && disabled&feature_lessopen == 0 {
+		// SVG images are text when the language to highlight text in is given
+		in_opts.handling.rsvg_convert = find_rsvg_convert()
+	}
+	if opts.Role != "pager" || opts.WrapMarkers || opts.LiveInput {
+		// the text of a screen or a man page
+		in_opts.kind = kind_text
+	}
 	// the colors change with those of the terminal, see colors.go
 	lp, err := loop.New(loop.ColorSchemeChangeNotifications)
 	if err != nil {
@@ -91,6 +106,7 @@ func main(_ *cli.Command, opts *Options, args []string) (rc int, err error) {
 	}
 	app := new_app(lp, conf, src, name, opts.Follow)
 	app.disabled = disabled
+	in_opts.ctx, app.document.cancel = context.WithCancel(context.Background())
 	if opts.Role == "man" {
 		// the name of the page, to format it again when the window is resized, see man.go
 		app.show_man_pages(utils.IfElse(len(args) == 0, os.Getenv("MAN_PN"), ""))
@@ -106,8 +122,11 @@ func main(_ *cli.Command, opts *Options, args []string) (rc int, err error) {
 	// only text that is read once is highlighted, and not the text of a
 	// screen, which has wrap markers, nor STDIN, unless its language is given,
 	// see highlight.go
-	if opts.Syntax != "never" && (len(args) > 0 || syntax != "") && !opts.Follow && opts.Role == "pager" && !opts.WrapMarkers {
+	if opts.Syntax != "never" && !opts.Follow && opts.Role == "pager" && !opts.WrapMarkers {
+		// also for the files opened later, such as those in an archive that is STDIN
 		app.file_opts.highlight, app.file_opts.syntax = true, syntax
+	}
+	if app.file_opts.highlight && (len(args) > 0 || syntax != "") {
 		// the path is used to detect the language, which is given for STDIN
 		path := "STDIN"
 		if len(args) > 0 {
@@ -115,17 +134,33 @@ func main(_ *cli.Command, opts *Options, args []string) (rc int, err error) {
 		}
 		in_opts.highlight = &highlight_spec{path: path, syntax: syntax}
 	}
-	// shared by fits_in_window() and the reading of the rest of the input
-	in_opts.decoders = new_input_decoders(in_opts)
 	// live input does not end, so whether it fits is not known
-	if opts.QuitIfOneScreen && !opts.Follow && !opts.LiveInput && len(args) < 2 {
-		if fits, err := fits_in_window(input_file, src, in_opts); err != nil || fits {
+	quit_if_fits := opts.QuitIfOneScreen && !opts.Follow && !opts.LiveInput && len(args) < 2
+	if quit_if_fits {
+		// otherwise it is detected by start_reading()
+		input_file = in_opts.unpack(input_file)
+		if in_opts.listing != nil {
+			src.SetPrivateLinks()
+		}
+		// shared by fits_in_window() and the reading of the rest of the input
+		in_opts.decoders = new_input_decoders(in_opts)
+	}
+	if quit_if_fits && in_opts.kind != kind_picture {
+		fits, err := fits_in_window(input_file, src, in_opts)
+		if fits && err == nil && (in_opts.unpack_err != nil || in_opts.producer_error() != nil) {
+			// it is shown with the error
+			fits = false
+		}
+		if err != nil || fits {
 			if err == nil {
 				// the input as it is, as less does, so that the terminal wraps
 				// its lines, and its tabs are kept
 				_, err = src.WriteTo(os.Stdout)
 			}
-			return utils.IfElse(err == nil, 0, 1), err
+			if err != nil {
+				return 1, cli.UntrustedError{Err: err}
+			}
+			return 0, nil
 		}
 	}
 	if len(args) > 0 {
@@ -160,6 +195,12 @@ func main(_ *cli.Command, opts *Options, args []string) (rc int, err error) {
 		if err := app.zstd.WriteQueries(&queries, graphics.GraphicsCommand{}, zstd_query_id); err != nil {
 			return "", err
 		}
+		if err := write_graphics_query(&queries); err != nil {
+			return "", err
+		}
+		if err := app.images.media.WriteQueries(&queries, media_query_id); err != nil {
+			return "", err
+		}
 		lp.QueueWriteString(queries.String())
 		if opts.Role == "scrollback" {
 			// kitty then gives the pager the images of the scrollback, on the screen used, see images.go
@@ -178,6 +219,7 @@ func main(_ *cli.Command, opts *Options, args []string) (rc int, err error) {
 	}
 	lp.OnCapabilitiesReceived = func(tc loop.TerminalCapabilities) error {
 		app.terminal_replied = true
+		app.on_graphics_known()
 		if err := app.on_capabilities(); err != nil {
 			return err
 		}
@@ -208,6 +250,7 @@ func main(_ *cli.Command, opts *Options, args []string) (rc int, err error) {
 	lp.OnMouseEvent = app.on_mouse_event
 	lp.OnEscapeCode = app.on_escape_code
 	err = lp.Run()
+	app.images.media.Cleanup()
 	app.clear_search()
 	if err != nil {
 		return 1, err
@@ -218,7 +261,8 @@ func main(_ *cli.Command, opts *Options, args []string) (rc int, err error) {
 		return 1, nil
 	}
 	if e := app.input_error.Load(); e != nil {
-		return 1, *e
+		// it can have the names of files
+		return 1, cli.UntrustedError{Err: *e}
 	}
 	if opts.DumpOnExit != "none" {
 		if err = app.dump(opts.DumpOnExit == "full", os.Stdout); err != nil {
@@ -232,6 +276,9 @@ func main(_ *cli.Command, opts *Options, args []string) (rc int, err error) {
 // the terminal wraps its lines, all of it if full is set, else from its start
 // to the end of the last line shown, see --dump-on-exit
 func (self *app) dump(full bool, w io.Writer) error {
+	if p := self.src.Picture(); p != nil {
+		return self.dump_picture(p, w)
+	}
 	var b bytes.Buffer
 	if full {
 		if _, err := self.src.WriteTo(&b); err != nil {

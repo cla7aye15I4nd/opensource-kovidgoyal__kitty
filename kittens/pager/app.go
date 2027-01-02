@@ -3,6 +3,8 @@
 package pager
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -95,6 +97,10 @@ type app struct {
 	// Until then programs are not run, as they could read the token from
 	// the terminal, see shell.go.
 	terminal_replied bool
+	// Whether the terminal supports the graphics protocol, which is set
+	// before graphics_known is closed, once, when graphics_replied is set, see picture.go
+	graphics_supported, graphics_replied bool
+	graphics_known                       chan struct{}
 	// The timers of a save, the loop, except in tests
 	timers config.Timers
 	// What is being typed in the status line, if anything, and whether a
@@ -216,17 +222,25 @@ type document struct {
 	input_error atomic.Pointer[error]
 	// The text of the input before it was highlighted, if it was, to
 	// highlight it again when the colors of the terminal change, the error
-	// doing so, if any, and what makes highlighting it again wait for that
+	// doing so, or showing the input as a picture, if any, and what makes highlighting it again wait for that
 	// done before, see highlight.go
-	highlighted     atomic.Pointer[highlighted_input]
-	highlight_error atomic.Pointer[error]
-	highlight_lock  sync.Mutex
+	highlighted      atomic.Pointer[highlighted_input]
+	background_error atomic.Pointer[error]
+	highlight_lock   sync.Mutex
 	// The path of the file the input is read from, empty for STDIN, how it
 	// is read, and the offset in it where reading stopped, -1 if it did not,
 	// or it is not a regular file, see follow.go
 	input_path   string
 	input_opts   input_options
 	input_offset atomic.Int64
+	// Stops reading the input
+	cancel context.CancelFunc
+	// The listing the text is, if it is one of an archive or folder, see archive.go
+	listing atomic.Pointer[file_listing]
+	// Whether the input is shown as a hex dump, set before it is read
+	hex_dumped atomic.Bool
+	// Whether the input is a picture that is still read or rendered, of which nothing is shown until that is done
+	reading_picture atomic.Bool
 	// Whether the file of the input, if it was read again for F, is still
 	// read at its end, see follow.go
 	follow_reading atomic.Bool
@@ -244,14 +258,14 @@ type document struct {
 
 // A document showing the source, whose view follows it, if follow is set
 func new_document(src *Source, name string, follow bool) *document {
-	ans := &document{src: src, view: NewView(src, follow), name: name, was_at_end: true, start_line: -1}
+	ans := &document{src: src, view: NewView(src, follow), name: name, was_at_end: true, start_line: -1, cancel: func() {}}
 	ans.input_offset.Store(-1)
 	return ans
 }
 
 // A pager showing the input, which is read by another goroutine
 func new_app(lp *loop.Loop, conf *Config, src *Source, name string, follow bool) *app {
-	ans := &app{document: new_document(src, name, follow), lp: lp, conf: conf, term: loop_terminal{lp}, timers: lp, cursor_line: -1, follow_opt: follow, spinner: tui.NewSpinner("dots")}
+	ans := &app{document: new_document(src, name, follow), lp: lp, conf: conf, term: loop_terminal{lp}, timers: lp, cursor_line: -1, follow_opt: follow, spinner: tui.NewSpinner("dots"), graphics_known: make(chan struct{})}
 	ans.mouse = config.MouseShortcutTracker{Actions: conf.MouseShortcuts, Dispatch: ans.dispatch_mouse_action, Timers: lp}
 	ans.hover.x, ans.hover.y = -1, -1
 	ans.init_auto_scroll()
@@ -295,22 +309,49 @@ func key_label(key string) string {
 // Start reading the input of the document shown, see read_input()
 func (self *app) start_reading(f *os.File, opts input_options) {
 	d := self.document
-	if h := opts.highlight; h != nil && h.syntax == "" {
+	// that of a stream is detected below, as it waits for its data
+	if unread_part(f) != nil {
+		opts.detect_kind(f)
+	}
+	if h := opts.highlight; h != nil && h.syntax == "" && !h.is_named {
 		// the language of a pipe or other stream, which has no name to
 		// detect it from, is detected only if it is given
 		if st, err := f.Stat(); err != nil || !st.Mode().IsRegular() {
 			opts.highlight = nil
 		}
 	}
-	if opts.decoders == nil {
-		opts.decoders = new_input_decoders(opts)
-	}
 	d.input_opts = opts
 	opts.stopped = func(offset int64) { d.input_offset.Store(offset) }
 	go func() {
+		wait_for_writer(f, opts.context())
+		f := opts.unpack(f)
+		if opts.unpack_err != nil {
+			d.background_error.Store(&opts.unpack_err)
+		}
+		if opts.listing != nil {
+			d.listing.Store(opts.listing)
+			d.src.SetPrivateLinks()
+		}
+		if opts.decoders == nil {
+			opts.decoders = new_input_decoders(opts)
+		}
+		if opts.kind == kind_picture {
+			if self.read_picture_input(f, d, opts) {
+				self.on_input_changed(d)
+				self.input_finished(d, errors.Join(f.Close(), opts.producer_error()))
+				return
+			}
+			opts.kind = opts.kind_without_picture()
+			opts.decompress_svgz(f)
+			opts.decoders = new_input_decoders(opts)
+		}
+		d.hex_dumped.Store(opts.kind == kind_hex)
 		err := read_input(f, d.src, opts, func() { self.on_input_changed(d) })
+		if err == nil {
+			err = opts.producer_error()
+		}
 		self.input_finished(d, err)
-		if err == nil && opts.highlight != nil {
+		if err == nil && opts.highlight != nil && opts.kind == kind_text {
 			// the text is shown as it is until it is highlighted
 			self.highlight_input(d, *opts.highlight)
 		}
@@ -496,6 +537,8 @@ func (self *app) scrollbars_lost() {
 // shows the screen it showed before the pager
 func (self *app) on_resume() error {
 	self.scrollbars_lost()
+	self.images.lost()
+	self.virtual_sent = 0
 	return self.on_resize(loop.ScreenSize{}, loop.ScreenSize{})
 }
 
@@ -531,6 +574,7 @@ func (self *app) on_escape_code(etype loop.EscapeCodeType, payload []byte) error
 
 // Called when the input has grown or ended, or failed, or the search found more
 func (self *app) on_wakeup() error {
+	self.images.send_frames(self.term)
 	// a man page formatted by man, see man.go
 	if err := self.on_man_page(); err != nil {
 		return err
@@ -575,8 +619,11 @@ func (self *app) draw_later(wait time.Duration) error {
 // before the view is changed by the user, as when the view follows the input,
 // changes to it scroll the view to the end, if it was there when drawn.
 func (self *app) apply_input_changes() error {
-	if e := self.highlight_error.Swap(nil); e != nil {
+	if e := self.background_error.Swap(nil); e != nil {
 		self.message = (*e).Error()
+	}
+	if self.view.layout_picture() {
+		self.input_changed.Store(true)
 	}
 	// the generation is checked as well, as the input can be restyled
 	// before it is told that it changed, see rehighlight()
@@ -941,6 +988,9 @@ func (self *app) redraw_all() {
 
 // Where in the input the view is, for the status line, as = in less does
 func (self *app) position_text() string {
+	if p := self.src.Picture(); p != nil {
+		return fmt.Sprintf("%s bytes %d", p, len(p.file))
+	}
 	info := self.frame.Info
 	if len(info) == 0 {
 		return fmt.Sprintf("%d lines", self.view.NumLines())
@@ -1090,6 +1140,10 @@ func (self *app) draw() (err error) {
 		if g := self.gutter_needed(); g != self.gutter {
 			// more lines than the numbers had room for
 			if err = self.layout_gutter(); err != nil {
+				return err
+			}
+			// a picture is laid out for the width
+			if err = self.apply_input_changes(); err != nil {
 				return err
 			}
 		}

@@ -143,6 +143,34 @@ with :option:`--override <kitty +kitten pager --override>`, such as with
 """,
 )
 
+opt(
+    'show_as',
+    '*:image binary:hex archive:list compressed:text',
+    long_text="""
+What to show image files, and other :ref:`binary files <pager_binary_files>`, as.
+A space separated list of the name of a format, followed by a colon and one of
+:code:`image`, :code:`hex`, for a hex dump, or :code:`text`. The formats are
+:code:`png`, :code:`jpeg`, :code:`gif`, :code:`webp`, :code:`jxl`, :code:`tiff`,
+:code:`bmp`, :code:`pbm`, :code:`pgm`, :code:`ppm`, :code:`pam` and :code:`svg`. :code:`*` is
+all image formats that are not in the list, and :code:`binary` all binary files
+that are not images, which cannot be shown as :code:`image`. :code:`archive` is
+all :ref:`archives <pager_archives>`, for which :code:`list` shows the files in
+them, and :code:`compressed` all other compressed files, for which :code:`text`
+shows what they are when decompressed. What is not in the
+list is shown as it is by default. For example, to show GIF files as hex dumps
+and other binary files as text::
+
+    show_as gif:hex binary:text
+
+Images in the text variants of :code:`pbm`, :code:`pgm` and :code:`ppm` are shown
+as text, unless the format is in the list by name. SVG images can be shown as
+:code:`image` only if the :program:`rsvg-convert` program is installed, otherwise
+they are shown as text, use :code:`svg:text` to always show them as text. To see the data of an
+image once, use :option:`--override <kitty +kitten pager --override>`, as in
+:code:`kitten pager -o 'show_as=*:hex' image.png`.
+""",
+)
+
 egr()  # }}}
 
 # status {{{
@@ -625,11 +653,12 @@ map(
 map('Select lines with the keyboard', 'start_line_selection --allow-fallback=shifted,ascii shift+v start_visual_selection line')
 map('Open a hyperlink with the keyboard', 'hyperlink_hints --allow-fallback=shifted,ascii o hyperlink_hints')
 map(
-    'Go back to the previous man page',
+    'Go back to the previous man page, or the archive or folder a file is in',
     'man_back --allow-fallback=shifted,ascii ctrl+t man_back',
     long_text="""
 Go back to the man page shown before the one opened last, from a reference to
-it, see :ref:`pager_man`.
+it, see :ref:`pager_man`, or from a file in an archive or folder to the list of
+the files it was opened from, see :ref:`pager_archives` and :ref:`pager_folders`.
 """,
 )
 map(
@@ -715,7 +744,7 @@ map('Cursor mode: move down', 'cursor_down --mode=cursor --allow-fallback=shifte
 map('Cursor mode: move up', 'cursor_up --mode=cursor --allow-fallback=shifted,ascii k cursor_move up')
 map('Cursor mode: move up', 'cursor_up --mode=cursor up cursor_move up')
 map('Cursor mode: move up', 'cursor_up --mode=cursor --allow-fallback=shifted,ascii ctrl+p cursor_move up')
-map('Cursor mode: copy the selection, or move down', 'cursor_copy_or_down --mode=cursor enter cursor_copy_or_down')
+map('Cursor mode: copy the selection, open the file of an archive or folder, or move down', 'cursor_copy_or_down --mode=cursor enter cursor_copy_or_down')
 map('Cursor mode: move to the next word', 'cursor_next_word --mode=cursor --allow-fallback=shifted,ascii w cursor_word next')
 map(
     'Cursor mode: move to the next word, of WORDs, separated by blanks',
@@ -845,7 +874,8 @@ truncated.
 --quit-if-one-screen -F
 type=bool-set
 Write the text to the terminal as it is and quit, instead of showing it, if it
-fits in the window with its lines wrapped, as :code:`less -F` does. The input
+fits in the window with its lines wrapped, as :code:`less -F` does. Image files
+are always shown in the pager. The input
 is read until it ends, or has more than fits in the window, before anything is
 shown.
 
@@ -865,7 +895,8 @@ filter applied, if any.
 --chop-long-lines -S
 type=bool-set
 Start with lines that are wider than the window cut at its right edge, rather
-than wrapped, as :code:`less -S` does.
+than wrapped, as :code:`less -S` does. Image files are shown at their full
+size, rather than scaled down to fit in the window.
 
 
 --line-numbers -N
@@ -988,7 +1019,8 @@ help_text = """\
 Display text in a pager with various features such as searching, copy/paste, etc.
 Text can come from the specified files or from STDIN. If no filename is specified
 and STDIN is not a TTY, it is used. The files are shown one at a time, with
-commands such as :code:`:next` to go to the next one.
+commands such as :code:`:next` to go to the next one. Folders and archives are
+shown as a list of the files in them, which can be opened.
 
 As in :program:`less`, the keys of the commands of arguments that start with
 :code:`+` are pressed once all of the text was read, for instance :code:`+G` to
@@ -1010,6 +1042,6 @@ elif __name__ == '__doc__':
     cd['options'] = OPTIONS
     cd['help_text'] = help_text
     cd['short_desc'] = 'Display text in a pager with various features'
-    cd['args_completion'] = CompletionSpec.from_string('type:file mime:text/* group:"Text files"')
+    cd['args_completion'] = CompletionSpec.from_string('type:file mime:text/*,image/* group:"Text files and images"')
 elif __name__ == '__conf__':
     sys.options_definition = definition  # type: ignore

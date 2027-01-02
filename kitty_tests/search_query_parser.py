@@ -64,3 +64,51 @@ class TestSQP(BaseTest):
 
         tree = build_tree(r'id:"a\"b" and id:"c d"', 'id')
         self.ae([(n.location, n.query) for n in tree.iter_token_nodes()], [('id', 'a"b'), ('id', 'c d')])
+
+    def test_search_query_quoted_tokens(self):
+        from kitty.search_query_parser import AndNode, NoLocation, NotNode, OrNode, SearchTreeNode, TokenNode, build_tree
+
+        def as_tuple(n: SearchTreeNode) -> tuple:
+            if isinstance(n, TokenNode):
+                return n.location, n.query
+            if isinstance(n, NotNode):
+                return 'NOT', as_tuple(n.rhs)
+            assert isinstance(n, (AndNode, OrNode))
+            return 'AND' if isinstance(n, AndNode) else 'OR', as_tuple(n.lhs), as_tuple(n.rhs)
+
+        def t(q: str, expected: tuple, allow_no_location: bool = True) -> None:
+            with self.subTest(q=q, allow_no_location=allow_no_location):
+                self.ae(as_tuple(build_tree(q, ('id', 'title', 'env'), allow_no_location)), expected)
+
+        # Quoted values, optionally with a space after the colon
+        for allow_no_location in (True, False):
+            t('title: "foo"', ('title', 'foo'), allow_no_location)
+            t('env:"FOO=bar"', ('env', 'FOO=bar'), allow_no_location)
+            t('not id:1 or id:2', ('OR', ('NOT', ('id', '1')), ('id', '2')), allow_no_location)
+
+        # A quoted word after a field that already has a value must not replace it
+        t('id:1 "2"', ('AND', ('id', '1'), ('all', '2')))
+        t('title:foo""', ('AND', ('title', 'foo'), ('all', '')))
+        t('title:a: "b"', ('AND', ('title', 'a:'), ('all', 'b')))
+
+        # Quoted operators are words
+        t('"not" foo', ('AND', ('all', 'not'), ('all', 'foo')))
+        t('foo "and" bar', ('AND', ('all', 'foo'), ('AND', ('all', 'and'), ('all', 'bar'))))
+        t('foo "OR" bar', ('AND', ('all', 'foo'), ('AND', ('all', 'OR'), ('all', 'bar'))))
+        t('title:"or" "and"', ('AND', ('title', 'or'), ('all', 'and')))
+
+        # Without allow_no_location these are errors that say how to quote values
+        for q, word in (
+            ('id:1 "2"', '2'),
+            ('title:foo""', ''),
+            ('env:FOO="bar"', 'bar'),
+            ('title:a: "b"', 'b'),
+            ('title:"a" "b"', 'b'),
+            ('title:a "id:1"', 'id:1'),
+            ('id:1 "or" id:2', 'or'),
+            ('id:1 "and" id:2', 'and'),
+            ('"not" id:1', 'not'),
+        ):
+            with self.subTest(q=q), self.assertRaises(NoLocation) as cm:
+                build_tree(q, ('id', 'title', 'env'))
+            self.assertIn(f'No location specified before "{word}". To use quotes, quote the entire value', cm.exception.msg)

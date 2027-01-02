@@ -140,9 +140,11 @@ def replacements() -> tuple[tuple[str, str], ...]:
 
 
 class NoLocation(ParseException):
-    def __init__(self, tt: str):
+    def __init__(self, tt: str, is_quoted: bool = False):
         a, sep, b = tt.partition(':')
-        if sep == ':':
+        if is_quoted:
+            super().__init__(f'No location specified before "{tt}". To use quotes, quote the entire value, for example: env:"NAME=some value"')
+        elif sep == ':':
             super().__init__(f'{a} is not a recognized location in {tt}')
         else:
             super().__init__(f'No location specified before {tt}')
@@ -206,26 +208,29 @@ class Parser:
             raise ParseException(_('Extra characters at end of search'))
         return prog
 
+    def is_operator(self, op: str) -> bool:
+        return self.token_type() == TokenType.WORD and self.lcase_token() == op
+
     def or_expression(self) -> SearchTreeNode:
         lhs = self.and_expression()
-        if self.lcase_token() == 'or':
+        if self.is_operator('or'):
             self.advance()
             return OrNode(lhs, self.or_expression())
         return lhs
 
     def and_expression(self) -> SearchTreeNode:
         lhs = self.not_expression()
-        if self.lcase_token() == 'and':
+        if self.is_operator('and'):
             self.advance()
             return AndNode(lhs, self.and_expression())
 
         # Account for the optional 'and'
-        if (self.token_type() in (TokenType.WORD, TokenType.QUOTED_WORD) or self.token() == '(') and self.lcase_token() != 'or':
+        if (self.token_type() in (TokenType.WORD, TokenType.QUOTED_WORD) or self.token() == '(') and not self.is_operator('or'):
             return AndNode(lhs, self.and_expression())
         return lhs
 
     def not_expression(self) -> SearchTreeNode:
-        if self.lcase_token() == 'not':
+        if self.is_operator('not'):
             self.advance()
             return NotNode(self.not_expression())
         return self.location_expression()
@@ -248,7 +253,7 @@ class Parser:
             assert tt is not None
             if self.allow_no_location:
                 return TokenNode('all', tt)
-            raise NoLocation(tt)
+            raise NoLocation(tt, is_quoted=True)
 
         tt = self.token(advance=True)
         assert tt is not None
@@ -268,7 +273,7 @@ class Parser:
         if len(words) > 1 and words[0].lower() in self.locations:
             loc = words[0].lower()
             words = words[1:]
-            if len(words) == 1 and self.token_type() == TokenType.QUOTED_WORD:
+            if words == [''] and self.token_type() == TokenType.QUOTED_WORD:
                 tt = self.token(advance=True)
                 assert tt is not None
                 return TokenNode(loc, tt)

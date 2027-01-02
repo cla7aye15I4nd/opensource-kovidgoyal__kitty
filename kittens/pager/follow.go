@@ -5,7 +5,8 @@ package pager
 import (
 	"fmt"
 	"io"
-	"os"
+
+	"github.com/kovidgoyal/kitty/tools/utils"
 )
 
 var _ = fmt.Print
@@ -41,7 +42,11 @@ func (self *app) resume_reading() error {
 	if self.input_path == "" || offset < 0 || !self.input_done.Load() || self.input_error.Load() != nil {
 		return nil
 	}
-	f, err := os.Open(self.input_path)
+	f, mode, err := utils.OpenWithoutBlocking(self.input_path)
+	if err == nil && !mode.IsRegular() {
+		f.Close()
+		err = fmt.Errorf("%s is not a regular file any more", self.input_path)
+	}
 	if err != nil {
 		self.message = err.Error()
 		return nil
@@ -58,7 +63,8 @@ func (self *app) resume_reading() error {
 	// what is read after the text that was highlighted is not
 	opts.follow, opts.highlight, opts.keep_following = true, nil, self.follow_reading.Load
 	// reading starts again where the last read ended, with nothing pending
-	opts.decoders = nil
+	opts.decoders, opts.offset = nil, offset
+	opts.kind = utils.IfElse(self.hex_dumped.Load(), kind_hex, kind_text)
 	self.start_reading(f, opts)
 	if s := self.search.Load(); s != nil {
 		return self.restart_search(s, self.view.search != nil)
